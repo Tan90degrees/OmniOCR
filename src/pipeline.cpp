@@ -1,6 +1,7 @@
 #include "omniocr/core.hpp"
 #include "omniocr/plugins.hpp"
 #include "recognition_pool.hpp"
+#include "memory_budget.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -10,6 +11,40 @@
 #include <thread>
 
 namespace omniocr {
+namespace {
+uint64_t json_resident_bytes(const Json& value) {
+    uint64_t bytes = 128; // node storage, allocator and container overhead
+    if (value.is_string()) return memory::add(bytes, value.get_ref<const std::string&>().capacity());
+    if (value.is_structured()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (value.is_object()) bytes = memory::add(bytes, it.key().capacity());
+            bytes = memory::add(bytes, json_resident_bytes(*it));
+        }
+    }
+    return bytes;
+}
+struct BudgetedCrop {
+    MemoryLease memory; // release after image and its storage are destroyed
+    Image image;
+};
+} // namespace
+uint64_t Pipeline::estimated_page_resident_bytes(int width, int height) const {
+    using namespace memory;
+    const auto& layout = config_.at("layout");
+    const auto pixels = uint64_t(width) * height;
+    Image input{width, height, {}};
+    uint64_t bytes = mul(pixels, 3);
+    if (config_.contains("postprocess") && config_.at("postprocess").contains("composite") &&
+        config_.at("postprocess").at("composite").value("enabled", false))
+        bytes = add(bytes, mul(pixels, 3)); // masked redetection copy
+    if (layout.contains("image_size")) {
+        input.width = layout.at("image_size").at(0);
+        input.height = layout.at("image_size").at(1);
+        bytes = add(bytes, mul(uint64_t(input.width) * input.height, 3));
+    }
+    const auto prompt = layout.value("prompt", layout.at("provider") == "mineru" ? "\nLayout Detection:" : "");
+    return add(bytes, models_->estimated_workspace_bytes(layout.at("model"), input, prompt.size()));
+}
 Pipeline::Pipeline(Json config, ModelFactory factory) : config_(normalize_config(config)) {
     validate_config(config_);
     models_ = std::make_unique<ModelRegistry>(config_.at("models"), std::move(factory));
@@ -23,7 +58,8 @@ Json Pipeline::recognition_metrics() {
     return recognition_pool_ ? recognition_pool_->metrics() : Json{{"enabled", false}};
 }
 Page Pipeline::process_page(int number, const Image& image, const fs::path& output_dir,
-                            int box_workers, const BoxSubmit& submit, const CancellationToken& cancel) {
+                            int box_workers, const BoxSubmit& submit, const CancellationToken& cancel,
+                            MemoryLease* budget, MemoryLease* result_budget) {
     CancellationScope page_scope(cancel.get());
     throw_if_cancelled();
     const auto execution = config_.value("execution", Json::object());
@@ -67,6 +103,17 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
         };
         auto boxes=postprocess_boxes(detect(image),
             config_.value("postprocess",Json::object()),image,detect);
+        if (result_budget) {
+            uint64_t retained = memory::add(512, memory::mul(boxes.size(), sizeof(Region) + 512));
+            for (const auto& b : boxes) {
+                retained = memory::add(retained, memory::mul(b.polygon.capacity(), sizeof(b.polygon[0])));
+                retained = memory::add(retained, memory::add(b.type.capacity(), b.raw_type.capacity()));
+                retained = memory::add(retained, json_resident_bytes(b.provenance));
+                retained = memory::add(retained, json_resident_bytes(b.extensions));
+            }
+            result_budget->retain(retained);
+        }
+        if (budget) budget->shrink(image.rgb.capacity());
         Page page; page.number = number; page.width = image.width; page.height = image.height;
         page.regions.resize(boxes.size());
         // Preparation rejoins the shared BOX pool after each region. Optional
@@ -88,8 +135,21 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 std::lock_guard<std::mutex> lock(error_mutex);
                 if (!error) error = failure;
                 stop = true;
+            } catch (const memory::LimitError&) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!error) error = failure;
+                stop = true;
             } catch (const std::exception& e) {
-                if (record) page.regions[i].error = e.what();
+                if (record) {
+                    try {
+                        if (result_budget) result_budget->retain(std::char_traits<char>::length(e.what()));
+                        page.regions[i].error = e.what();
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(error_mutex);
+                        if (!error) error = std::current_exception();
+                        stop = true;
+                    }
+                }
                 else { std::lock_guard<std::mutex> lock(error_mutex); if (!error) error = failure; stop = true; }
             } catch (...) {
                 std::lock_guard<std::mutex> lock(error_mutex);
@@ -102,7 +162,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
             Region& region = page.regions[i];
             try {
                 throw_if_cancelled();
-                region.box = boxes[i];
+                region.box = std::move(boxes[i]);
                 const Json* route = nullptr;
                 if (routes.contains(region.box.type)) route = &routes.at(region.box.type);
                 else if (routes.contains("*")) route = &routes.at("*");
@@ -112,6 +172,34 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 if (route->value("cropper", std::string("bbox_crop")) == "polygon_mask_crop" &&
                     region.box.polygon.empty() && route->value("crop_fallback", std::string{}) == "bbox_crop")
                     region.box.extensions["omniocr.crop_fallback"] = "bbox_crop";
+                MemoryLease crop_budget;
+                if (budget && *budget) {
+                    using namespace memory;
+                    const auto cropper = route->value("cropper", std::string("bbox_crop"));
+                    Image shape{image.width, image.height, {}};
+                    if (cropper == "bbox_crop" || cropper == "polygon_mask_crop") {
+                        const auto& rect = cropper == "polygon_mask_crop" && !region.box.polygon.empty() &&
+                            region.box.crop_bbox ? *region.box.crop_bbox : region.box.bbox;
+                        const auto [x0, y0, x1, y1] = image.crop_bounds(rect);
+                        shape.width = x1 - x0; shape.height = y1 - y0;
+                    }
+                    if (region.box.rotation == 90 || region.box.rotation == 270)
+                        std::swap(shape.width, shape.height);
+                    const auto pixels = uint64_t(shape.width) * shape.height;
+                    const auto base = mul(pixels, 3);
+                    uint64_t scratch = region.box.rotation ? base : 0;
+                    if (action == "image" || route->value("save_crop", false))
+                        scratch = std::max(scratch, add(mul(pixels, 32), 3 * MiB));
+                    if (action == "recognize") {
+                        const auto prompt = route->value("prompt", "Text Recognition:");
+                        const auto estimate = [&](const std::string& id) {
+                            scratch = std::max(scratch, models_->estimated_workspace_bytes(id, shape, prompt.size()));
+                        };
+                        if (route->contains("models")) for (const auto& id : route->at("models")) estimate(id);
+                        else estimate(route->at("model"));
+                    }
+                    crop_budget = budget->reserve(box, add(base, scratch));
+                }
                 auto crop = crop_region(image, region.box, *route);
                 if (region.box.rotation) crop = crop.rotate(region.box.rotation);
                 if (action == "image" || route->value("save_crop", false)) {
@@ -124,7 +212,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 }
                 if (action == "recognize") {
                     const auto bytes = crop.rgb.size();
-                    auto recognize = [&, i, route, owned = std::make_shared<Image>(std::move(crop))] {
+                    auto recognize = [&, i, route, owned = std::make_shared<BudgetedCrop>(BudgetedCrop{std::move(crop_budget), std::move(crop)})] {
                         CancellationScope recognition_scope(cancel.get());
                         throw_if_cancelled();
                         if (stop.load()) throw Cancelled();
@@ -136,11 +224,12 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                         bool recognized = false;
                         for (const auto& candidate : candidates) {
                             try {
-                                auto result = models_->infer(candidate, *owned, route->value("prompt", "Text Recognition:"));
+                                auto result = models_->infer(candidate, owned->image, route->value("prompt", "Text Recognition:"));
                                 throw_if_cancelled();
                                 // A candidate is successful only after task-specific adapter decoding.
                                 // Malformed model output is handled by the same candidate fallback.
                                 auto decoded = decode_recognition(result, *route, region.box.type);
+                                if (result_budget) result_budget->retain(memory::add(decoded.text.capacity(), decoded.raw_text.capacity()));
                                 region.raw_text = std::move(decoded.raw_text);
                                 region.text = std::move(decoded.text);
                                 // Expose the configured v2 model binding while leasing its
@@ -151,6 +240,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                                 recognized = true;
                                 break;
                             } catch (const Cancelled&) { throw; }
+                            catch (const memory::LimitError&) { throw; }
                             catch (const std::exception& e) {
                                 if (!failures.empty()) failures += "; ";
                                 failures += candidate + ": " + e.what();
@@ -213,9 +303,9 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                         if (!error) error = std::current_exception();
                     }
                 }
-                if (outstanding.fetch_sub(1) == 1) {
+                {
                     std::lock_guard<std::mutex> guard(done_mutex);
-                    done.notify_one();
+                    if (outstanding.fetch_sub(1) == 1) done.notify_one();
                 }
             };
             try {

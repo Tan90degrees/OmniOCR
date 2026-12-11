@@ -122,15 +122,43 @@ curl -X DELETE -H "Authorization: Bearer $OCR_API_KEY" \
 
 ## 调度和部署边界
 
-`execution.document_workers`（默认 2）控制同时进行文件读取、PDF 渲染、Office 转换的文档数，按待处理文件优先级领取任务；`execution.max_queued_pages`（默认 2）约束就绪页面队列；`server.max_queued_page_bytes`（默认 256 MiB）同时约束队列中 RGB 图像与拷贝预留字节，超过单页限制的渲染页使所属任务失败。读取线程完成页面拷贝前会预留名额与字节；其他线程可继续调度。`execution.page_workers`（默认取 `execution.workers`，否则 4）限制同时在处理的页面数；`execution.box_workers`（默认 1，范围 1–128）是**所有页面共享**的 BOX 工作线程数，设置为大于 1 时单页多个 BOX 能同时识别，不会为每页再创建一套 BOX 线程。每页最多向全局池提交 `min(BOX 数, box_workers)` 个任务；布局仍先在页面线程完成。各模型还受自己的 `max_concurrent_requests`（默认 `instances`）限制。高优先级文件的**已就绪页面**优先取得空闲页面线程；BOX 池的排队不继承文件优先级。每个文件按页号和 BOX 原顺序汇总结果，文件失败不会中断其他任务；断开 HTTP 连接不取消已提交任务。
+`execution.document_workers`（默认 2）控制同时进行文件读取、PDF 渲染、Office 转换的文档数，按待处理文件优先级领取任务；`execution.max_queued_pages`（默认 2）约束就绪页面队列；`server.max_queued_page_bytes`（默认 256 MiB）约束队列中的 RGB 字节，超过单页限制的渲染页使所属任务失败。读取线程将页面所有权移交给队列，避免整页拷贝；为兼容现有采集端，`reserved_page_bytes` 字段仍返回 0。`execution.page_workers`（默认取 `execution.workers`，否则 4）限制同时在处理的页面数；`execution.box_workers`（默认 1，范围 1–128）是**所有页面共享**的 BOX 工作线程数，设置为大于 1 时单页多个 BOX 能同时识别，不会为每页再创建一套 BOX 线程。每页最多向全局池提交 `min(BOX 数, box_workers)` 个任务；布局仍先在页面线程完成。各模型还受自己的 `max_concurrent_requests`（默认 `instances`）限制。高优先级文件的**已就绪页面**优先取得空闲页面线程；BOX 池的排队不继承文件优先级。每个文件按页号和 BOX 原顺序汇总结果，文件失败不会中断其他任务；断开 HTTP 连接不取消已提交任务。
 
-页面字节限制针对等待队列及其预留拷贝，不包含正在转换的子进程、读取线程当前页、正在推理的页面、BOX 裁剪图像和结果缓冲。需结合 `document-workers`、`page-workers`、`box-workers`、`document.max_pixels` 和容器内存预算设置，不能将该值直接当作进程 RSS 上限。HTTP 当前使用每连接一个服务线程，`server.http_connections` 默认 128、可配 16–1024；提高该值会增加线程/FD 占用。`server.connection_timeout_seconds` 默认 30、范围 1–3600；`server.max_result_bytes` 默认 64 MiB（JSON/Markdown），`server.max_asset_bytes` 默认 128 MiB（PNG），两者范围 1 字节至 1 TiB。应在活跃任务上限之外留出状态轮询和结果下载连接。
+旧的 `max_queued_page_bytes` 只控制就绪队列，不包含正在转换的子进程、读取线程当前页、正在推理的页面、BOX 裁剪图像和结果缓冲。需结合 `document-workers`、`page-workers`、`box-workers`、`document.max_pixels` 和容器内存预算设置，不能将该值直接当作进程 RSS 上限。HTTP 当前使用每连接一个服务线程，`server.http_connections` 默认 128、可配 16–1024；提高该值会增加线程/FD 占用。`server.connection_timeout_seconds` 默认 30、范围 1–3600；`server.max_result_bytes` 默认 64 MiB（JSON/Markdown），`server.max_asset_bytes` 默认 128 MiB（PNG），两者范围 1 字节至 1 TiB。应在活跃任务上限之外留出状态轮询和结果下载连接。
 
 可在[模型池配置](configuration.md#模型池)里为每个模型设置 `batch_size` 和 `max_batch_wait_ms`。相同模型 ID 的跨文件、跨页 BOX 可共同组成一次原生批量推理；`max_concurrent_requests` 是同时运行的批次数上限。单页多 BOX + 单套 vLLM 服务可用 `instances: 1, max_concurrent_requests: 8`，并在配置中设置 `execution.page_workers: 4`、`box_workers: 8`、`document_workers: 4`；即使仅有 1 页在 OCR 阶段，也能向后端发出最多 8 个 BOX 请求。vLLM 的客户端 `batch_size` 保持 1，具体并行度取决于 BOX 数和服务端容量。等待组批的页面仍计入 `page-workers` 并持有裁剪图像，不能只按已就绪页队列的字节上限估算进程内存。
 
 本版单进程的任务状态仅在内存中，上传文件与成功输出保留在 data-dir 中直至显式删除；服务重启不会自动恢复旧任务，`max-jobs` 是进程生命周期内累计接受的任务上限，即使删除任务也不会重置。尚不支持运行中更改优先级、持久化队列、跨节点/多租户调度或幂等键。模型初始化在服务启动时进行。
 
 ARM64 离线包在启用服务端构建的工作流通过后包含 `server.sh`，但不包含 CANN、NPU 驱动、模型权重或 vLLM 服务。310P3 + DocLayout + OvisOCR2 的服务器实机并发、长稳尚未验收；此前的 [ACL 退出 SIGSEGV 记录](https://github.com/Tan90degrees/OmniOCR/issues/2) 在用户最新测试中未再复现。
+
+## 按文件的内存预算
+
+REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任务先返回 202，再由读取线程探测文件和申请阶段配额；申请失败通过任务的 `failed/error` 返回。预算关闭时不限制这些阶段。CLI 和批处理不使用 REST 预算。
+
+| 字段 | 默认 | 约束 |
+|---|---:|---|
+| `input_bytes` | 2 GiB | 全局转换和元数据探测 |
+| `page_bytes` | 2 GiB | 全局渲染、解码、就绪页、版面与正在识别的原页 |
+| `box_bytes` | 4 GiB | 全局裁剪、旋转、图像编码和 OCR 请求工作区，包含等待模型的 BOX |
+| `result_bytes` | 512 MiB | 全局已产生和收集中的结果数据 |
+| `finalize_bytes` | 1 GiB | 全局跨页合并、JSON 和 Markdown 生成工作区 |
+| `max_page_bytes_per_file` / `max_box_bytes_per_file` | 对应阶段全局上限 | 单文件的页面和 BOX 字节上限，可单独收紧 |
+| `max_pages_per_file` / `max_boxes_per_file` | 2 / 64 | 单文件同时持有的页面 / BOX 配额数，不限制文档总页数或单页检测结果数 |
+| `max_result_bytes_per_file` | 64 MiB | 单文件结果保留上限 |
+| `wait_timeout_ms` | 120000 | 每次阶段准入最长等待；独立于转换、模型排队和 HTTP 超时 |
+| `pdf_base_bytes` | 32 MiB | PDF 工具与探测工作区基数 |
+| `conversion_base_bytes` / `conversion_expansion_multiplier` | 128 MiB / 6 | `基数 + 倍数 × max(文件字节, ZIP 目录声明的解压字节)` |
+
+页面预算在调用渲染器或分配像素缓冲前预留，按 PDF 页尺寸、DPI、缩放上限或图片实际宽高计算。正式解码前复查 PDF 渲染输出尺寸。渲染临时区在移交页面时归还；版面结束归还版面工作区，原页配额直到该页 OCR 完成才归还。BOX 按裁剪和旋转后的尺寸，以及每个备选模型的实际 `input_resize` 计算，计入 PNG、Base64、HTTP 响应或本地张量工作区。可用 `models.<id>.memory_workspace_bytes` 加上实测的单请求 Host 临时内存。BOX 和页面工作线程数仍是并发的硬上限，阶段配额会随任务大小进一步收紧并发。
+
+单次申请超过阶段容量会立即失败。临时不足会等待至超时；取消会退出等待并在对应分配释放后归还配额。结果额度不足时会直接使任务失败，以避免文件各自持有部分结果并互相等待。跨页合并和序列化使用独立配额，因此可以释放已经占满的结果区。
+
+`GET /v1/metrics` 的 `memory_budget` 显示全局和各阶段的 `bytes`、`peak_bytes`、`limit_bytes`、`leases`、`waiting`、`waited_total`、`rejected_total` 及最大的单次申请 `largest_request_bytes`（包括拒绝的申请）。`GET /v1/jobs/<id>` 在启用时返回同样口径的文件级指标，以及源文件字节、ZIP 声明解压字节和已探测页数。文件总峰值用于看实际同时持有的配额；不能用各阶段峰值相加代替它。
+
+这是 Host 内存的调度预算。像素缓冲可从尺寸计算，第三方子进程、解码器、通用 JSON 解析、插件与运行时内部工作区仍需实测校准；ZIP 声明值是估算输入，ZIP64 和无法读取的目录按源文件字节回退。模型常驻区、设备内存、容器页缓存、线程栈和 allocator 滞留需另外留空间。部署时先用 `容器上限 − 常驻基线 − 未计量开销 − 安全余量` 得到可分配总量，再将其分给五个阶段。对 Poppler 或 Office 峰值需要强制隔离时，应给转换进程使用独立的 cgroup 限额；当前实现给它们预约额度，但不限制第三方分配器本身。
+
+可将 [ACL + PaddleOCR-VL 示例](../configs/acl-paddle-vl-memory-budget.md) 合并到现有配置。首轮对照保持输入、DPI 和模型槽位不变，关联观察阶段等待、文件失败数、吞吐与 Pod 峰值。若容器仍有余量且某阶段持续等待，只增加该阶段额度；若文件频繁被同阶段拒绝，先比较其 `largest_request_bytes` 和 `limit_bytes`，区分单件超额与全局争抢。
 
 ## 输入格式
 

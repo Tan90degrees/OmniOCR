@@ -1,5 +1,6 @@
 #include "omniocr/core.hpp"
 #include "box_pool.hpp"
+#include "document_reader.hpp"
 #include <microhttpd.h>
 #include <algorithm>
 #include <atomic>
@@ -136,6 +137,14 @@ extern "C" void stop_server(int) { stopping = 1; }
 } // namespace
 
 class ServerScheduler {
+    struct PageResult {
+        MemoryLease budget;
+        Page page;
+    };
+    struct FinishedDocument {
+        std::vector<MemoryLease> retained;
+        Document doc;
+    };
     struct Job {
         std::string id;
         fs::path input, output;
@@ -149,7 +158,8 @@ class ServerScheduler {
         size_t upload_bytes = 0;
         bool reader_done = false;
         size_t outstanding = 0;
-        std::map<int, Page> pages;
+        std::map<int, PageResult> pages;
+        std::shared_ptr<memory::File> memory;
         std::string source;
     };
     struct JobPriority {
@@ -162,6 +172,7 @@ class ServerScheduler {
         std::shared_ptr<Job> job;
         int number;
         uint64_t sequence;
+        MemoryLease memory;
         Image image;
     };
     Pipeline pipeline_;
@@ -169,6 +180,9 @@ class ServerScheduler {
     Json postprocess_settings_;
     int schema_version_ = 0;
     Options options_;
+    Json memory_settings_;
+    // Outlives all queued pages and retained results.
+    std::unique_ptr<memory::Budget> memory_;
     BoxTaskPool box_pool_;
     std::mutex mutex_;
     std::condition_variable changed_;
@@ -179,7 +193,7 @@ class ServerScheduler {
     // Completed jobs remain queryable, but never participate in scheduling.
     std::priority_queue<std::shared_ptr<Job>, std::vector<std::shared_ptr<Job>>, JobPriority> waiting_;
     std::deque<Pending> pages_;
-    size_t queued_page_bytes_ = 0, reserved_page_bytes_ = 0, reserved_pages_ = 0;
+    size_t queued_page_bytes_ = 0;
     std::vector<std::thread> threads_;
     std::thread cleanup_thread_;
     std::deque<std::shared_ptr<Job>> cleanup_queue_;
@@ -191,13 +205,15 @@ class ServerScheduler {
         return state == "succeeded" || state == "failed" || state == "cancelled";
     }
     Json status_locked(const Job& j) const {
-        return {{"id", j.id}, {"status", j.state}, {"priority", j.priority},
+        Json result = {{"id", j.id}, {"status", j.state}, {"priority", j.priority},
                 {"pages_queued", j.pages_queued}, {"pages_completed", j.pages_completed},
                 {"error", j.error}, {"source_name", j.input.filename().string()},
                 {"source_type", j.uploaded ? "upload" : "path"},
                 {"source_bytes", j.uploaded ? j.upload_bytes : 0},
                 {"result_url", "/v1/jobs/" + j.id + "/result"},
                 {"markdown_url", "/v1/jobs/" + j.id + "/result?format=markdown"}};
+        if (j.memory) result["memory_budget"] = memory_->metrics(j.memory.get());
+        return result;
     }
     bool finish_cancel_locked(const std::shared_ptr<Job>& job) {
         if (job->state != "cancelling" || job->reader_running || job->pages_running ||
@@ -233,12 +249,16 @@ class ServerScheduler {
         }
     }
     void discard_pages_locked(const std::shared_ptr<Job>& job) {
+        // Destroy image storage before the matching lease even when deque
+        // erasure moves other entries over this one.
+        for (auto& pending : pages_) {
+            if (pending.job != job) continue;
+            queued_page_bytes_ -= pending.image.rgb.size();
+            pending.image = {};
+            pending.memory = {};
+        }
         pages_.erase(std::remove_if(pages_.begin(), pages_.end(),
-            [&](const Pending& page) {
-                if (page.job != job) return false;
-                queued_page_bytes_ -= page.image.rgb.size();
-                return true;
-            }), pages_.end());
+            [&](const Pending& pending) { return pending.job == job; }), pages_.end());
     }
 
     void fail_locked(const std::shared_ptr<Job>& job, const std::string& message) {
@@ -253,7 +273,7 @@ class ServerScheduler {
         discard_pages_locked(job);
         changed_.notify_all();
     }
-    bool finalize_locked(const std::shared_ptr<Job>& job, Document& output) {
+    bool finalize_locked(const std::shared_ptr<Job>& job, FinishedDocument& output) {
         if (!job->reader_done || job->outstanding || job->state == "failed" ||
             job->state == "cancelling" || terminal(job->state) ||
             job->state == "finalizing") return false;
@@ -261,17 +281,31 @@ class ServerScheduler {
             fail_locked(job, "document produced no pages");
             return false;
         }
+        output.doc.source = job->source;
+        output.doc.pages.reserve(job->pages.size());
+        output.retained.reserve(job->pages.size());
+        for (auto& entry : job->pages) {
+            output.retained.push_back(std::move(entry.second.budget));
+            output.doc.pages.push_back(std::move(entry.second.page));
+        }
         job->state = "finalizing";
         job->finalizer_running = true;
-        output.source = job->source;
-        for (auto& entry : job->pages) output.pages.push_back(std::move(entry.second));
         job->pages.clear();
         return true;
     }
-    void finalize(const std::shared_ptr<Job>& job, Document doc) {
+    void finalize(const std::shared_ptr<Job>& job, FinishedDocument output) {
+        CancellationScope scope(job->cancel.get());
+        MemoryLease workspace;
         try {
-            postprocess_document(doc,postprocess_settings_);
-            write_outputs(doc, job->output, "both", schema_version_);
+            // Reserve a separate pool so a full result pool cannot prevent
+            // finalization and reclamation of retained pages.
+            workspace = memory_ ? memory_->acquire(job->memory, memory::finalize,
+                memory::add(64 * 1024, memory::mul(memory_->retained(*job->memory), 10))) : MemoryLease{};
+            postprocess_document(output.doc, postprocess_settings_);
+            write_outputs(output.doc, job->output, "both", schema_version_);
+            output.doc = {};
+            output.retained.clear();
+            workspace = {};
             std::lock_guard<std::mutex> guard(mutex_);
             job->finalizer_running = false;
             if (job->state == "finalizing") {
@@ -281,6 +315,9 @@ class ServerScheduler {
                 inflight_upload_bytes_ -= job->upload_bytes;
             } else finish_cancel_locked(job);
         } catch (const std::exception& e) {
+            output.doc = {};
+            output.retained.clear();
+            workspace = {};
             std::lock_guard<std::mutex> guard(mutex_);
             job->finalizer_running = false;
             fail_locked(job, e.what());
@@ -303,57 +340,54 @@ class ServerScheduler {
             }
             CancellationScope scope(job->cancel.get());
             try {
-                read_document(job->input, document_settings_, [&](int number, const Image& image) {
+                DocumentReadHooks hooks;
+                if (memory_) {
+                    using namespace memory;
+                    const auto source = fs::file_size(job->input);
+                    auto ext = job->input.extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                    const auto expanded = (ext == ".docx" || ext == ".pptx" || ext == ".xlsx" ||
+                        ext == ".odt" || ext == ".ods" || ext == ".odp" || ext == ".epub" || ext == ".ofd") ?
+                        zip_declared_expanded_bytes(job->input, source) : 0;
+                    memory_->set_source(*job->memory, source, expanded);
+                    const auto conversion_bytes = add(memory_settings_.value("conversion_base_bytes", 128 * MiB),
+                        mul(std::max(source, expanded), memory_settings_.value("conversion_expansion_multiplier", uint64_t(6))));
+                    const auto pdf_base = memory_settings_.value("pdf_base_bytes", 32 * MiB);
+                    hooks.input = [&, conversion_bytes, pdf_base](bool converting, uint64_t bytes) {
+                        return memory_->acquire(job->memory, input, converting ? conversion_bytes : add(pdf_base, mul(bytes, 2)));
+                    };
+                    hooks.page_count = [&](int count) { memory_->set_page_count(*job->memory, count); };
+                    hooks.decoded_page_bytes = [this](int w, int h) { return pipeline_.estimated_page_resident_bytes(w, h); };
+                    hooks.decode_workspace_bytes = [](int w, int h) { return add(64 * 1024, mul(uint64_t(w) * h, 16)); };
+                    hooks.page = [&, pdf_base](int w, int h, bool pdf, uint64_t encoded) {
+                        const auto decode = add(hooks.decode_workspace_bytes(w, h), encoded);
+                        const auto render = pdf ? add(add(pdf_base, mul(encoded, 2)), mul(uint64_t(w) * h, 12)) : 0;
+                        return memory_->acquire(job->memory, page, std::max({decode, render, hooks.decoded_page_bytes(w, h)}));
+                    };
+                }
+                read_document_owned(job->input, document_settings_, [&](int number, Image&& image, MemoryLease lease) {
+                    Image owned = std::move(image);
                     throw_if_cancelled();
-                    const size_t bytes = image.rgb.size();
+                    const size_t bytes = owned.rgb.size();
                     if (bytes > options_.max_queued_page_bytes)
                         throw std::runtime_error("rendered page exceeds queued page byte limit");
                     std::unique_lock<std::mutex> lock(mutex_);
                     changed_.wait(lock, [&] {
                         return shutdown_ || job->state == "failed" || job->state == "cancelling" ||
-                               (pages_.size() + reserved_pages_ < size_t(options_.max_queued_pages) &&
-                                bytes <= options_.max_queued_page_bytes -
-                                         queued_page_bytes_ - reserved_page_bytes_);
+                               (pages_.size() < size_t(options_.max_queued_pages) &&
+                                bytes <= options_.max_queued_page_bytes - queued_page_bytes_);
                     });
                     if (shutdown_ || job->state == "failed" || job->state == "cancelling")
                         throw std::runtime_error("document processing cancelled");
-                    // Reserve capacity, then copy the image without holding the
-                    // global scheduler lock. Reader-owned images are not movable.
-                    ++reserved_pages_;
-                    reserved_page_bytes_ += bytes;
-                    lock.unlock();
-                    Image owned;
-                    try { owned = image; }
-                    catch (...) {
-                        lock.lock();
-                        --reserved_pages_;
-                        reserved_page_bytes_ -= bytes;
-                        lock.unlock();
-                        changed_.notify_all();
-                        throw;
-                    }
-                    lock.lock();
-                    --reserved_pages_;
-                    reserved_page_bytes_ -= bytes;
-                    if (shutdown_ || job->state == "failed" || job->state == "cancelling") {
-                        lock.unlock();
-                        changed_.notify_all();
-                        throw std::runtime_error("document processing cancelled");
-                    }
-                    try { pages_.push_back({job, number, sequence_++, std::move(owned)}); }
-                    catch (...) {
-                        lock.unlock();
-                        changed_.notify_all();
-                        throw;
-                    }
+                    pages_.push_back({job, number, sequence_++, std::move(lease), std::move(owned)});
                     queued_page_bytes_ += bytes;
                     ++job->outstanding;
                     ++job->pages_queued;
                     job->state = "processing";
                     lock.unlock();
                     changed_.notify_all();
-                });
-                Document done;
+                }, hooks);
+                FinishedDocument done;
                 bool ready;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -392,25 +426,26 @@ class ServerScheduler {
                 work = std::move(*chosen);
                 pages_.erase(chosen);
                 queued_page_bytes_ -= work.image.rgb.size();
-            }
-            changed_.notify_all();
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                if (terminal(work.job->state) || work.job->state == "cancelling") continue;
                 ++work.job->pages_running;
             }
+            changed_.notify_all();
             bool counted = true;
             try {
                 // BOX work uses a separate fixed pool so one page can expose
                 // several regions concurrently without page_workers * box_workers
                 // OS threads. The model pool still bounds backend calls.
+                CancellationScope scope(work.job->cancel.get());
+                auto retained = memory_ ? memory_->acquire(work.job->memory, memory::result, 0) : MemoryLease{};
                 Page page = options_.box_workers > 1 ?
                     pipeline_.process_page(work.number, work.image, work.job->output,
                         options_.box_workers, [this](std::function<void()> task) {
                             return box_pool_.submit(std::move(task));
-                        }, work.job->cancel) :
-                    pipeline_.process_page(work.number, work.image, work.job->output, 1, {}, work.job->cancel);
-                Document done;
+                        }, work.job->cancel, &work.memory, &retained) :
+                    pipeline_.process_page(work.number, work.image, work.job->output, 1, {}, work.job->cancel,
+                                           &work.memory, &retained);
+                work.image = {};
+                work.memory = {};
+                FinishedDocument done;
                 bool ready;
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
@@ -418,21 +453,28 @@ class ServerScheduler {
                     counted = false;
                     ready = false;
                     if (work.job->state != "cancelling" && !terminal(work.job->state)) {
-                        if (!work.job->pages.emplace(work.number, std::move(page)).second)
+                        if (!work.job->pages.emplace(work.number, PageResult{std::move(retained), std::move(page)}).second)
                             throw std::runtime_error("duplicate PDF page number");
                         ++work.job->pages_completed;
                         --work.job->outstanding;
                         ready = finalize_locked(work.job, done);
+                    } else {
+                        page = {};
+                        retained = {};
                     }
                     finish_cancel_locked(work.job);
                 }
                 if (ready) finalize(work.job, std::move(done));
             } catch (const std::exception& e) {
+                work.image = {};
+                work.memory = {};
                 std::lock_guard<std::mutex> guard(mutex_);
                 if (counted) --work.job->pages_running;
                 fail_locked(work.job, e.what());
                 finish_cancel_locked(work.job);
             } catch (...) {
+                work.image = {};
+                work.memory = {};
                 std::lock_guard<std::mutex> guard(mutex_);
                 if (counted) --work.job->pages_running;
                 fail_locked(work.job, "unknown page inference error");
@@ -446,6 +488,8 @@ public:
           postprocess_settings_(config.value("postprocess",Json::object())),
           schema_version_(config.value("output",Json::object()).value("schema_version",0)),
           options_(std::move(options)),
+          memory_settings_(config.value("server", Json::object()).value("memory_budget", Json::object())),
+          memory_(memory_settings_.value("enabled", false) ? std::make_unique<memory::Budget>(memory_settings_) : nullptr),
           box_pool_(options_.box_workers > 1 ? options_.box_workers : 0) {
         fs::create_directories(options_.data_dir / "jobs");
         fs::permissions(options_.data_dir / "jobs", fs::perms::owner_all,
@@ -472,6 +516,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             shutdown_ = true;
+            for (auto& entry : jobs_) entry.second->cancel->store(true, std::memory_order_relaxed);
         }
         changed_.notify_all();
         for (auto& worker : threads_) worker.join();
@@ -527,6 +572,7 @@ public:
         job->upload_bytes = upload_bytes;
         job->uploaded = uploaded;
         job->source = fs::absolute(input).string();
+        if (memory_) job->memory = std::make_shared<memory::File>();
         {
             std::lock_guard<std::mutex> guard(mutex_);
             if (!reservations_.count(id)) throw std::runtime_error("job reservation missing");
@@ -624,11 +670,12 @@ public:
         return {{"active_jobs", active_jobs_}, {"reserved_jobs", reservations_.size()},
                 {"queued_documents", waiting_.size()}, {"queued_pages", pages_.size()},
                 {"queued_page_bytes", queued_page_bytes_},
-                {"reserved_page_bytes", reserved_page_bytes_},
+                {"reserved_page_bytes", 0},
                 {"inflight_upload_bytes", inflight_upload_bytes_},
                 {"admitted_total", admitted_}, {"succeeded_total", succeeded_},
                 {"failed_total", failed_}, {"cancelled_total", cancelled_},
                 {"rejected_total", rejected_},
+                {"memory_budget", memory_ ? memory_->metrics() : Json{{"enabled", false}}},
                 {"models", pipeline_.model_metrics()},
                 {"recognition", pipeline_.recognition_metrics()}};
     }

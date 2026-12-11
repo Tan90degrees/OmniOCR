@@ -54,6 +54,7 @@ void validate_config(const Json& c) {
     require(models.is_object() && !models.empty(), "models must be a nonempty object");
     for (const auto& [id, m] : models.items()) {
         require(!id.empty(), "empty model ID");
+        bounded(m, "memory_workspace_bytes", 0, 1ULL << 40);
         positive(m, "instances", 1, 128);
         positive(m, "max_concurrent_requests", m.value("instances", 1), 128);
         positive(m, "acquire_timeout_ms", 60000, 3600000);
@@ -426,7 +427,7 @@ void validate_config(const Json& c) {
         require(std::set<std::string>{"data_dir", "allowed_input_root", "host", "port", "api_key_env",
                                       "max_upload_bytes", "max_jobs", "max_active_jobs",
                                       "max_inflight_upload_bytes", "max_queued_page_bytes", "http_connections",
-                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes"}.count(key),
+                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget"}.count(key),
                 "unknown server setting: " + key);
     for (const auto* key : {"data_dir", "allowed_input_root", "api_key_env"})
         if (server.contains(key)) require(server.at(key).is_string() &&
@@ -444,6 +445,23 @@ void validate_config(const Json& c) {
     bounded(server, "connection_timeout_seconds", 1, 3600);
     bounded(server, "max_result_bytes", 1, 1ULL << 40);
     bounded(server, "max_asset_bytes", 1, 1ULL << 40);
+    if (server.contains("memory_budget")) {
+        const auto& budget = server.at("memory_budget");
+        require(budget.is_object(), "server.memory_budget must be an object");
+        const std::set<std::string> bytes{"input_bytes", "page_bytes", "box_bytes", "result_bytes",
+            "finalize_bytes", "max_result_bytes_per_file", "max_page_bytes_per_file", "max_box_bytes_per_file",
+            "conversion_base_bytes", "pdf_base_bytes"};
+        for (const auto& [key, value] : budget.items())
+            require(bytes.count(key) || key == "enabled" || key == "wait_timeout_ms" ||
+                key == "max_pages_per_file" || key == "max_boxes_per_file" ||
+                key == "conversion_expansion_multiplier", "unknown memory budget setting: " + key);
+        for (const auto& key : bytes) bounded(budget, key.c_str(), 1, 1ULL << 40);
+        if (budget.contains("enabled")) require(budget.at("enabled").is_boolean(), "memory_budget.enabled must be boolean");
+        bounded(budget, "wait_timeout_ms", 1, 3600000);
+        bounded(budget, "max_pages_per_file", 1, 384);
+        bounded(budget, "max_boxes_per_file", 1, 1000000);
+        bounded(budget, "conversion_expansion_multiplier", 1, 128);
+    }
     const auto doc = c.value("document", Json::object());
     positive(doc, "dpi", 150, 1200);
     positive(doc, "max_pages", 1000, 100000);
