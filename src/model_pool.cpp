@@ -1,3 +1,4 @@
+#include "memory_budget.hpp"
 #include "omniocr/core.hpp"
 #include "backends/http_client.hpp"
 #include "visual_buckets.hpp"
@@ -74,6 +75,10 @@ struct ModelRegistry::Impl {
         int input_factor = 1;
         uint64_t input_min_pixels = 0, input_max_pixels = std::numeric_limits<uint64_t>::max();
         bool input_resize_enabled = false;
+        enum class Workspace { Mock, Http, Local, Plugin } workspace = Workspace::Plugin;
+        uint64_t response_bytes = 0, fixed_workspace = 0, tensor_workspace = 0;
+        int max_batch_size = 1;
+        uint64_t payload_overhead = 0;
         bool batching = false;
         bool stopping = false;
         // All feedback and leases are protected by mutex. max_concurrent is a
@@ -611,7 +616,7 @@ struct ModelRegistry::Impl {
                     else batch[i]->answer.set_value(std::move(responses[i]));
             }
         }
-        Json infer(const Image& image, const std::string& prompt) {
+        Json infer(const Image& image, const std::string& prompt, std::array<int, 2>* actual_size) {
             throw_if_cancelled();
             std::optional<Image> resized;
             const Image* input=&image;
@@ -620,6 +625,7 @@ struct ModelRegistry::Impl {
                 resized.emplace(image.resize(size[0],size[1]));
                 input=&*resized;
             }
+            if (actual_size) *actual_size = size;
             if (batching) {
                 auto request = std::make_shared<Request>();
                 request->input = {input, prompt};
@@ -816,6 +822,29 @@ struct ModelRegistry::Impl {
 ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory) : impl_(std::make_unique<Impl>()) {
     for (const auto& [id, config] : models.items()) {
         auto pool = std::make_unique<Impl::Pool>();
+        const auto backend = config.value("backend", std::string{});
+        pool->fixed_workspace = config.value("memory_workspace_bytes", uint64_t(0));
+        if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") {
+            pool->workspace = Impl::Pool::Workspace::Http;
+            pool->response_bytes = config.value("max_response_bytes", 16 * memory::MiB);
+            pool->payload_overhead = config.value("parameters", Json::object()).dump().size() +
+                config.value("system_prompt", std::string{}).size() + config.value("form_fields", Json::object()).dump().size();
+        } else if (backend == "acl" || backend == "onnx") {
+            pool->workspace = Impl::Pool::Workspace::Local;
+            const auto& pre = config.at("preprocess");
+            const auto pixels = uint64_t(pre.at("width").get<int>()) * pre.at("height").get<int>();
+            pool->tensor_workspace = memory::mul(pixels, 3);
+            for (const auto& in : config.at("inputs")) {
+                const auto source = in.at("source").get<std::string>();
+                const auto items = source == "image" ? memory::mul(pixels, 3) :
+                    source == "constant" ? in.at("data").size() : 2;
+                pool->tensor_workspace = memory::add(pool->tensor_workspace, memory::mul(items, 12));
+            }
+        } else if (backend == "mock") {
+            pool->workspace = Impl::Pool::Workspace::Mock;
+            // Mock responses are known and stable at startup.
+            pool->response_bytes = config.contains("response") ? config.at("response").dump().size() : 0;
+        }
         pool->timeout_ms = config.value("acquire_timeout_ms", 60000);
         const int default_batch = config.value("batch_size", 1);
         const int default_wait = config.value("max_batch_wait_ms", 5);
@@ -946,6 +975,7 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory) : impl_(s
                 throw std::runtime_error("invalid instance batch settings for " + id);
             pool->slots.push_back({batch, wait});
             pool->batching |= batch > 1;
+            pool->max_batch_size = std::max(pool->max_batch_size, batch);
         }
         // Each active slot owns an independent backend handle. HTTP slots are
         // lightweight connection clients; local backends require separate
@@ -974,10 +1004,42 @@ std::array<int, 2> ModelRegistry::input_size(const std::string& id, const Image&
     if (it==impl_->pools.end()) throw std::runtime_error("unknown model: " + id);
     return it->second->input_size(image);
 }
-Json ModelRegistry::infer(const std::string& id, const Image& image, const std::string& prompt) {
+uint64_t ModelRegistry::estimated_workspace_bytes(const std::string& id, const Image& image,
+                                                   size_t prompt_bytes) const {
+    using namespace memory;
+    const auto& pool = *impl_->pools.at(id);
+    const auto [w, h] = pool.input_size(image);
+    const auto pixels = uint64_t(w) * h;
+    uint64_t bytes = (w == image.width && h == image.height) ? 0 : mul(pixels, 3);
+    using Work = Impl::Pool::Workspace;
+    switch (pool.workspace) {
+    case Work::Http: {
+        // Encoder scratch, PNG, base64, payload copies and curl body. The
+        // response allowance covers the wire buffer and ordinary OCR JSON.
+        // The encoder's fixed hash table has 16K buckets and can retain
+        // several MiB of pointers on noisy images. Small crops only touch a
+        // fraction of these buckets.
+        const auto encoder_fixed = add(128 * 1024, std::min(mul(pixels, 24), 3 * MiB));
+        bytes = add(bytes, add(encoder_fixed, add(mul(pixels, 48), mul(pool.response_bytes, 4))));
+        bytes = add(bytes, mul(add(pool.payload_overhead, prompt_bytes), 16));
+        break;
+    }
+    case Work::Local:
+        // Resized RGB and float tensors; backend-specific allocations use
+        // the model override measured for the deployed ACL/ONNX engine.
+        // A single request may form a padded tail for a static batch engine.
+        bytes = add(bytes, mul(pool.tensor_workspace, pool.max_batch_size));
+        break;
+    case Work::Mock: bytes = add(bytes, mul(pool.response_bytes, 16)); break;
+    case Work::Plugin: bytes = add(bytes, mul(pixels, 32)); break;
+    }
+    return add(add(bytes, 64 * 1024), pool.fixed_workspace);
+}
+Json ModelRegistry::infer(const std::string& id, const Image& image, const std::string& prompt,
+                          std::array<int, 2>* actual_size) {
     auto it = impl_->pools.find(id);
     if (it == impl_->pools.end()) throw std::runtime_error("unknown model: " + id);
-    return it->second->infer(image, prompt);
+    return it->second->infer(image, prompt, actual_size);
 }
 Json ModelRegistry::scheduler_metrics() {
     Json result = Json::object();

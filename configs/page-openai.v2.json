@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "executors": {
+    "page_api": {
+      "backend": "openai_chat",
+      "endpoint": "http://127.0.0.1:18079/v1/chat/completions",
+      "served_model": "your-page-ocr-model",
+      "instances": 1,
+      "max_concurrent_requests": 8,
+      "max_response_bytes": 1048576,
+      "parameters": {"temperature": 0, "max_tokens": 4096}
+    }
+  },
+  "models": {
+    "page_ocr": {
+      "executor": "page_api",
+      "adapter": "page.markdown",
+      "prompt": "Read this entire page and return its content as Markdown."
+    }
+  },
+  "pipeline": {
+    "mode": "single_stage",
+    "page": {"model": "page_ocr"}
+  },
+  "execution": {"page_workers": 8, "document_workers": 2}
+}

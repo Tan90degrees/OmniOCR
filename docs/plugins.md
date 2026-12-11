@@ -4,7 +4,7 @@
 
 ## 已实现的插件边界
 
-`include/omniocr/plugins.hpp` 提供内置 C++ 注册表：布局解析 `LayoutAdapter`、识别结果 `RecognitionAdapter`、裁剪 `CropAdapter`、执行实现 `BackendFactory`。部署启动时注册，运行期不会对单个文件动态加载任意代码。主流水线只请求注册 ID；BOX 类型映射、实例共享、候选回退及全局页面调度沿用旧机制。
+`include/omniocr/plugins.hpp` 提供内置 C++ 注册表：布局解析 `LayoutAdapter`、识别结果 `RecognitionAdapter`、裁剪 `CropAdapter`、执行实现 `BackendFactory`。部署启动时注册，运行期不会对单个文件动态加载任意代码。另可注册整页解码 `PageAdapter` 和 RGB 预处理 `ImagePreprocessor`。主流水线只请求注册 ID；BOX 类型映射、实例共享、候选回退及全局页面调度沿用旧机制。
 
 内置布局适配：`paddle`、`mineru`、`normalized`（兼容旧版）及 **`paddle.doclayout_v3.http`**。后者消费已经由 Paddle 推理服务后处理的 `boxes` JSON（或 `res.boxes`），支持 `label`、`coordinate`、`score`、`polygon_points`、`order: null`。这是 **HTTP 后处理结果适配**，并非 Paddle V3 ONNX/OM 原始 logits/masks/排序头解码器，也不是声明官方权重已在目标 NPU 完成精度/性能验收。
 
@@ -27,6 +27,28 @@ python tools/paddle_layout_server.py --model PP-DocLayoutV3 --device cpu --port 
 Paddle 环境必须安装经验证的匹配版本并固定权重 revision、预测选项；`--validate` 不会启动服务或检测权重。当前 CI 只测试自建协议夹具，不包含真实 V3 权重。
 
 `output.schema_version` 可独立设为 1 或 2；不指定时，旧矩形流水线维持 schema v1，出现 V3 几何或空阅读顺序时自动写 v2。v2 每个 block 增加 `polygon`、`crop_bbox`、`reading_order`（可为 null）、`source_index`、`provenance`、`extensions`，其 ID 使用稳定的原始返回索引 `p{page}-s{source_index}`；v1 故意只导出 bbox 和旧字段，会丢掉这些信息。显式 null 阅读顺序的区域保留在 JSON 中，但默认不进入 Markdown 正文。
+
+## 组合执行协议、模型处理与流水线
+
+| 配置层 | 负责什么 | 可选能力 |
+|---|---|---|
+| `executors.<id>` | 运行模型、请求协议、超时、连接与并发 | `openai_chat`（兼容 `vllm`）、`http_json`、`http_multipart`、ONNX、ACL、mock、外部后端 |
+| `models.<id>` | 逻辑模型任务及其前后处理 | `executor`、`prompt`、`preprocess`、`response_path`、`adapter` |
+| `pipeline` | 文件转页之后的推理路径 | `single_stage` 整页直出、`two_stage` 布局后逐块识别 |
+
+模型绑定的可选字段 `preprocess.resize: [宽,高]` 做图像缩放，`preprocess.color: grayscale` 将灰度复制到 RGB 三通道。二者发生在执行器 `input_resize` 和 ACL/ONNX 的张量预处理之前。C++ 可用 `register_image_preprocessor` 注册原地、保持宽高和 RGB 长度不变的预处理，配置为 `preprocess.adapter` 和可选 `preprocess.options`；通过 `preprocess.workspace_bytes` 为自定义临时空间计费。现有 C ABI 无需重编译；新预处理和整页适配器目前是 C++ 注册接口。
+
+`response_path` 是 JSON Pointer，例如 `/result/pages/0`，在执行器协议解包之后、任务解码之前选择子值。OpenAI Chat 先将回复解包为 `{"text":"..."}`；选取裸字符串后可使用文本适配器。布局、整页和识别路由可覆盖绑定上的提示词、预处理、响应路径或适配器。两阶段路由可用 `"models":["primary","backup"]`，不同候选可以使用不同解码器、提示词和尺寸，即使共享同一个执行池；只有调用及解码均成功才停止回退，输出记录成功的绑定 ID。旧 v1、v2 两阶段配置可继续使用。
+
+`http_multipart` 使用 HTTP POST，`image_field` 默认 `file`，上传内容为 PNG；`form_fields` 可带固定表单值，`prompt_field` 可传任务提示词。默认解析 JSON，设 `response_format: text` 则返回原始文本。该协议沿用 HTTP 连接复用、认证、响应限额和超时，仅支持单次请求，不声明原生批处理能力。自定义 API 如有不同签名或传输方式，可另注册后端；无需修改页面调度器。
+
+**一阶段**配置 `pipeline.mode: single_stage`、`pipeline.page.model: <绑定ID>`，每个已渲染页面直接调用一次模型，复用原有分页、模型并发、内存预约和输出。PDF/Office 仍按页，不向模型上传完整原始文档。整页推理或解码失败会导致对应文件失败。
+
+- `page.markdown` 接收字符串或 `{"text":"..."}`，输出覆盖整页的文本块，保留 Markdown。适用于[整页 OpenAI Chat 示例](../configs/page-openai.v2.json)。
+- `page.blocks` 接收结构化 JSON，例如 `{"blocks":[{"type":"text","bbox":[8,16,120,80],"text":"正文","order":0}]}`。可带 `polygon`（点对数组）、`raw_text`、`score` 和 `order:null`；顺序按阅读序排列，来源索引稳定。默认坐标为实际模型输入像素，或设 `coordinates: normalized` 使用 0–1；保存时映射回原页。见 [multipart 示例](../configs/page-multipart.v2.json)，需将 URL、表单字段和响应路径对齐实际 API。
+- `page.json_blocks` 示意同一块结构由生成模型作为 JSON 字符串返回的情形；要求合法 JSON，不自动剥离 Markdown 代码围栏。可用 `register_page_adapter` 接入其他结构。
+
+**两阶段**保留 `pipeline.layout` 和 `pipeline.routes`：布局 → BOX 裁剪 → OCR，复用共享线程池、异步识别、模型池和内存预算。可从 [布局 HTTP + Chat OCR 示例](../configs/doclayout-v3-http-ovisocr2.v2.json) 起步。一阶段不会运行布局后的 BOX 去重或裁剪规则；文档级跨页表格后处理仍可使用。两种模式按服务配置选择。
 
 ## 外部插件：稳定 C ABI v1
 

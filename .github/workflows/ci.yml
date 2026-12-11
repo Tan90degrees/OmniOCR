@@ -30,6 +30,9 @@ jobs:
           python3 tests/server_integration.py build/omniocr-server --formats
           python3 tests/server_performance_integration.py build/omniocr-server
           python3 tests/server_admission_integration.py build/omniocr-server
+          python3 tests/server_memory_budget_integration.py build/omniocr-server
+          python3 tests/server_admission_aimd_integration.py build/omniocr-server
+          python3 tests/model_pipelines_integration.py build/omniocr build/omniocr-server
           python3 tests/server_cancellation_integration.py build/omniocr-server
           python3 tests/dynamic_batch_integration.py build/omniocr-server
           python3 tests/dynamic_batch_integration.py build/omniocr-server --async

@@ -45,47 +45,68 @@ Json normalize_config(const Json& config) {
             throw std::runtime_error("unknown v2 executor: "+executor);
         return entry;
     };
-    Json layout=pipeline.at("layout");
-    const auto layout_binding=layout.at("model").get<std::string>();
-    const auto& layout_model=binding(layout_binding);
-    const std::string layout_adapter=layout_model.at("adapter").get<std::string>();
-    layout["model"]=layout_model.at("executor");
-    if (!layout.contains("provider")) layout["provider"]=layout_adapter;
-    if (!layout.contains("adapter")) layout["adapter"]=layout_adapter;
-    normalized["layout"]=std::move(layout);
-    normalized["routes"]=pipeline.at("routes");
-    for (auto& [type, route] : normalized["routes"].items()) {
-        if (!route.is_object()) throw std::runtime_error("v2 route must be an object: "+type);
-        if (route.value("action",std::string{})=="save_crop") route["action"]="image";
-        if (route.contains("task")) {
-            if (!route.contains("adapter") && route.at("task")=="table_recognition")
-                route["adapter"]="table";
+    auto apply_binding = [](Json& stage, const Json& model) {
+        // Stage overrides can specialize a reusable model binding.
+        for (const auto* key : {"adapter", "preprocess", "prompt", "response_path"}) {
+            if (!stage.contains(key) && model.contains(key)) stage[key] = model.at(key);
+        }
+    };
+    const auto mode = pipeline.value("mode", pipeline.contains("page") ? std::string("single_stage") : std::string("two_stage"));
+    if (mode == "single_stage") {
+        if (pipeline.contains("layout") || pipeline.contains("routes"))
+            throw std::runtime_error("single_stage pipeline cannot contain layout or routes");
+        Json page = pipeline.at("page");
+        const auto name = page.at("model").get<std::string>();
+        const auto& model = binding(name);
+        apply_binding(page, model);
+        page["model"] = model.at("executor");
+        page["binding_id"] = name;
+        normalized["page_model"] = std::move(page);
+    } else if (mode == "two_stage") {
+        if (pipeline.contains("page"))
+            throw std::runtime_error("two_stage pipeline cannot contain page");
+        Json layout = pipeline.at("layout");
+        const auto& layout_model = binding(layout.at("model").get<std::string>());
+        apply_binding(layout, layout_model);
+        layout["model"] = layout_model.at("executor");
+        if (!layout.contains("provider")) layout["provider"] = layout.at("adapter");
+        normalized["layout"] = std::move(layout);
+        normalized["routes"] = pipeline.at("routes");
+        for (auto& [type, route] : normalized["routes"].items()) {
+            if (!route.is_object()) throw std::runtime_error("v2 route must be an object: " + type);
+            if (route.value("action", std::string{}) == "save_crop") route["action"] = "image";
+            const bool table = route.value("task", std::string{}) == "table_recognition";
             route.erase("task");
-        }
-        if (route.contains("model")) {
-            const std::string id=route.at("model").get<std::string>();
-            const auto& selected=binding(id);
-            if (!route.contains("adapter")) route["adapter"]=selected.at("adapter");
-            route["binding_id"]=id;
-            route["model"]=selected.at("executor");
-        }
-        if (route.contains("models")) {
-            Json candidates=Json::array();
-            Json aliases=Json::object();
-            for (const auto& candidate : route.at("models")) {
-                const auto name=candidate.get<std::string>();
-                const auto& selected=binding(name);
-                const auto executor=selected.at("executor").get<std::string>();
-                candidates.push_back(executor);
-                aliases[executor]=name;
-                if (!route.contains("adapter")) route["adapter"]=selected.at("adapter");
-                else if (route.at("adapter")!=selected.at("adapter"))
-                    throw std::runtime_error("v2 route candidates have different task adapters: "+type);
+            if (route.contains("model") && route.contains("models"))
+                throw std::runtime_error("v2 route cannot set both model and models: " + type);
+            auto resolve = [&](Json& candidate, const std::string& name) {
+                const auto& model = binding(name);
+                apply_binding(candidate, model);
+                candidate["model"] = model.at("executor");
+                candidate["binding_id"] = name;
+            };
+            if (route.contains("model")) {
+                // Preserve the legacy single-binding table default. A list
+                // of candidates uses each binding's own task decoder.
+                if (table && !route.contains("adapter")) route["adapter"] = "table";
+                resolve(route, route.at("model").get<std::string>());
             }
-            route["models"]=std::move(candidates);
-            route["binding_ids"]=std::move(aliases);
+            if (route.contains("models")) {
+                if (!route.at("models").is_array())
+                    throw std::runtime_error("v2 route models must be an array: " + type);
+                Json candidates = Json::array();
+                for (const auto& name : route.at("models")) {
+                    Json candidate = Json::object();
+                    for (const auto* key : {"adapter", "preprocess", "prompt", "response_path"})
+                        if (route.contains(key)) candidate[key] = route.at(key);
+                    resolve(candidate, name.get<std::string>());
+                    candidates.push_back(std::move(candidate));
+                }
+                route.erase("models");
+                route["candidates"] = std::move(candidates);
+            }
         }
-    }
+    } else throw std::runtime_error("invalid v2 pipeline.mode: " + mode);
     return normalized;
 }
 } // namespace omniocr

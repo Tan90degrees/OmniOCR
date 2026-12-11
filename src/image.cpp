@@ -1,4 +1,4 @@
-#include "omniocr/core.hpp"
+#include "document_reader.hpp"
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -31,13 +31,18 @@ ImageLimits image_file_limits(const Json& settings) {
 Image Image::load(const fs::path& p, uint64_t max_pixels) {
     return load(p, ImageLimits{max_pixels});
 }
-Image Image::load(const fs::path& p, const ImageLimits& limits) {
+std::array<int, 2> read_image_dimensions(const fs::path& p, const ImageLimits& limits) {
     int w, h, c;
     if (!stbi_info(p.c_str(), &w, &h, &c) || w <= 0 || h <= 0)
         throw std::runtime_error("cannot read image: " + p.string());
     if (uint64_t(w) * h > limits.max_pixels) throw std::runtime_error("image exceeds max_pixels");
     if (w > limits.max_width) throw std::runtime_error("image exceeds max_width");
     if (h > limits.max_height) throw std::runtime_error("image exceeds max_height");
+    return {w, h};
+}
+Image Image::load(const fs::path& p, const ImageLimits& limits) {
+    auto [w, h] = read_image_dimensions(p, limits);
+    int c;
     auto pixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>(
         stbi_load(p.c_str(), &w, &h, &c, 4), stbi_image_free);
     if (!pixels) throw std::runtime_error("image decoding failed: " + p.string());
@@ -50,10 +55,9 @@ Image Image::load(const fs::path& p, const ImageLimits& limits) {
         }
     return out;
 }
-Image Image::crop(const std::array<double, 4>& b) const {
-    // This is also a public API: a caller may supply boxes without parse_layout().
-    // Clamp doubles BEFORE converting to int, to avoid undefined behavior for huge values.
-    validate_source(*this);
+std::array<int, 4> Image::crop_bounds(const std::array<double, 4>& b) const {
+    // Clamp doubles before converting to integers.
+    if (width <= 0 || height <= 0) throw std::runtime_error("invalid source image");
     for (double coordinate : b)
         if (!std::isfinite(coordinate)) throw std::runtime_error("non-finite crop coordinate");
     const int x1 = std::clamp(int(std::floor(std::clamp(b[0], 0., double(width)))), 0, width);
@@ -61,6 +65,11 @@ Image Image::crop(const std::array<double, 4>& b) const {
     const int x2 = std::clamp(int(std::ceil(std::clamp(b[2], 0., double(width)))), 0, width);
     const int y2 = std::clamp(int(std::ceil(std::clamp(b[3], 0., double(height)))), 0, height);
     if (x2 <= x1 || y2 <= y1) throw std::runtime_error("empty or inverted crop box");
+    return {x1, y1, x2, y2};
+}
+Image Image::crop(const std::array<double, 4>& b) const {
+    validate_source(*this);
+    const auto [x1, y1, x2, y2] = crop_bounds(b);
     auto out = allocate(x2 - x1, y2 - y1);
     for (int y = 0; y < out.height; ++y)
         std::copy_n(rgb.data() + (size_t(y + y1) * width + x1) * 3,

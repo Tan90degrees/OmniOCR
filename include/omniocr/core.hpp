@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <map>
 #include <limits>
 #include <optional>
 #include <string>
@@ -28,6 +29,7 @@ struct Image {
     std::vector<uint8_t> rgb;
     static Image load(const fs::path&, uint64_t max_pixels);
     static Image load(const fs::path&, const ImageLimits&);
+    std::array<int, 4> crop_bounds(const std::array<double, 4>&) const;
     Image crop(const std::array<double, 4>&) const;
     Image resize(int w, int h) const;
     Image rotate(int degrees) const;
@@ -81,7 +83,9 @@ public:
     ModelRegistry(const ModelRegistry&) = delete;
     ModelRegistry& operator=(const ModelRegistry&) = delete;
     std::array<int, 2> input_size(const std::string& id, const Image&) const;
-    Json infer(const std::string& id, const Image&, const std::string& prompt);
+    uint64_t estimated_workspace_bytes(const std::string& id, const Image&, size_t prompt_bytes = 0) const;
+    Json infer(const std::string& id, const Image&, const std::string& prompt,
+               std::array<int, 2>* actual_size = nullptr);
     Json scheduler_metrics();
 private:
     struct Impl;
@@ -133,6 +137,7 @@ struct BatchResult {
     std::string error;            // document-level failure; other jobs continue
 };
 class RecognitionTaskPool;
+class MemoryLease;
 class Pipeline {
 public:
     explicit Pipeline(Json config, ModelFactory factory = make_model);
@@ -149,8 +154,11 @@ private:
     using BoxSubmit = std::function<std::future<void>(std::function<void()>)>;
     Page process_page(int number, const Image& image, const fs::path& output_dir,
                       int box_workers, const BoxSubmit& submit = {},
-                      const CancellationToken& cancel = {});
+                      const CancellationToken& cancel = {},
+                      MemoryLease* memory = nullptr, MemoryLease* result = nullptr);
+    uint64_t estimated_page_resident_bytes(int width, int height) const;
     Json config_;
+    std::map<std::string, std::vector<Json>> recognition_stages_;
     std::unique_ptr<ModelRegistry> models_;
     std::unique_ptr<RecognitionTaskPool> recognition_pool_;
 };

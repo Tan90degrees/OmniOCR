@@ -27,10 +27,18 @@ HttpClient::HttpClient(Json settings) : impl_(std::make_unique<Impl>(std::move(s
 HttpClient::~HttpClient() = default;
 
 Json HttpClient::post(const Json& payload) {
+    const auto body = payload.dump();
+    return request(&body, nullptr, {}, Json{});
+}
+Json HttpClient::post_multipart(const std::vector<uint8_t>& png, const std::string& image_field, const Json& fields) {
+    return request(nullptr, &png, image_field, fields);
+}
+Json HttpClient::request(const std::string* body, const std::vector<uint8_t>* png,
+                         const std::string& image_field, const Json& fields) {
+    throw_if_cancelled();
     const auto& settings = impl_->settings;
     const auto& curl = impl_->curl;
     const auto url = settings.at("endpoint").get<std::string>();
-    const auto body = payload.dump();
     struct Response { std::string body; size_t limit; bool exceeded = false; } response{{}, settings.value("max_response_bytes", size_t(16777216))};
     auto receive = +[](char* ptr, size_t size, size_t nmemb, void* user) -> size_t {
         auto& r = *static_cast<Response*>(user);
@@ -47,7 +55,7 @@ Json HttpClient::post(const Json& payload) {
         headers.release();
         headers.reset(next);
     };
-    add_header("Content-Type: application/json");
+    if (body) add_header("Content-Type: application/json");
     auto key_env = settings.value("api_key_env", std::string{});
     if (!key_env.empty()) {
         auto* key = std::getenv(key_env.c_str());
@@ -55,6 +63,22 @@ Json HttpClient::post(const Json& payload) {
         std::string header = "Authorization: Bearer " + std::string(key);
         if (header.find_first_of("\r\n") != std::string::npos) { throw std::runtime_error("invalid API key"); }
         add_header(header.c_str());
+    }
+    std::unique_ptr<curl_mime, decltype(&curl_mime_free)> mime(nullptr, curl_mime_free);
+    if (png) {
+        mime.reset(curl_mime_init(curl.get()));
+        if (!mime) throw std::runtime_error("HTTP multipart allocation failed");
+        auto part = curl_mime_addpart(mime.get());
+        if (!part || curl_mime_name(part, image_field.c_str()) ||
+            curl_mime_filename(part, "image.png") || curl_mime_type(part, "image/png") ||
+            curl_mime_data(part, reinterpret_cast<const char*>(png->data()), png->size()))
+            throw std::runtime_error("HTTP multipart image allocation failed");
+        for (const auto& [key, value] : fields.items()) {
+            part = curl_mime_addpart(mime.get());
+            const auto text = value.is_string() ? value.get<std::string>() : value.dump();
+            if (!part || curl_mime_name(part, key.c_str()) || curl_mime_data(part, text.data(), text.size()))
+                throw std::runtime_error("HTTP multipart field allocation failed");
+        }
     }
     // Reset request pointers before local bodies/headers disappear, including on
     // exceptions. easy_reset retains the live connection, DNS and TLS caches.
@@ -64,8 +88,11 @@ Json HttpClient::post(const Json& payload) {
     } reset{curl.get()};
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body.data());
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(body.size()));
+    if (body) {
+        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body->data());
+        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(body->size()));
+    } else if (curl_easy_setopt(curl.get(), CURLOPT_MIMEPOST, mime.get()))
+        throw std::runtime_error("cannot set HTTP multipart body");
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, receive);
     curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
@@ -90,6 +117,7 @@ Json HttpClient::post(const Json& payload) {
     }
     long status = 0; curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
     if (status < 200 || status >= 300) throw HttpStatusError(status);
+    if (settings.value("response_format", std::string("json")) == "text") return std::move(response.body);
     return Json::parse(response.body);
 }
 // Preserve the public one-shot helper for existing custom models.
