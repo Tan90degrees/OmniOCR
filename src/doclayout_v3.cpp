@@ -35,22 +35,27 @@ double signed_area(const std::vector<std::array<double,2>>& p) {
     return total*.5;
 }
 }
-std::vector<Box> parse_doclayout_v3(const Json& response, const Json& layout, int width, int height) {
+std::vector<Box> parse_region_geometry(const Json& response, const Json& layout, int width, int height,
+                                       bool page_blocks) {
     if (width<=0 || height<=0) throw std::runtime_error("invalid page dimensions");
     const Json* root=&response;
     if (root->contains("res")) root=&root->at("res");
-    const auto& items=root->at("boxes");
-    if (!items.is_array()) throw std::runtime_error("V3 boxes must be an array");
+    const auto& items=root->at(page_blocks ? "blocks" : "boxes");
+    if (!items.is_array()) throw std::runtime_error("region list must be an array");
     const auto transform=make_transform_context(layout,width,height);
     const auto aliases=layout.value("type_map",Json::object());
     const double threshold=layout.value("score_threshold",0.0);
     const size_t max_boxes=layout.value("max_boxes",size_t(2000));
     std::vector<Box> result; result.reserve(std::min(items.size(),max_boxes));
+    if (page_blocks && items.size() > max_boxes) throw std::runtime_error("too many page blocks");
+    const auto* label = page_blocks ? "type" : "label";
+    const auto* bbox = page_blocks ? "bbox" : "coordinate";
+    const auto* points = page_blocks ? "polygon" : "polygon_points";
     for (size_t index=0; index<items.size(); ++index) {
         const auto& item=items[index];
         Box b;
         b.source_index=index;
-        b.type=item.at("label").get<std::string>();
+        b.type=item.at(label).get<std::string>();
         b.raw_type=b.type;
         if (aliases.contains(b.type)) b.type=aliases.at(b.type).get<std::string>();
         b.score=item.contains("score") && !item.at("score").is_null() ? numeric(item.at("score")) : 1.0;
@@ -64,14 +69,14 @@ std::vector<Box> parse_doclayout_v3(const Json& response, const Json& layout, in
         // sequence when the server does not run a reading-order head.
         if (!item.contains("order")) b.reading_order=int(index);
         b.order=b.reading_order.value_or(int(index));
-        if (item.contains("polygon_points") && !item.at("polygon_points").is_null()) {
-            b.polygon=polygon(item.at("polygon_points"));
+        if (item.contains(points) && !item.at(points).is_null()) {
+            b.polygon=polygon(item.at(points));
             for (auto& point : b.polygon) point=transform.to_page(point[0],point[1]);
             if (std::abs(signed_area(b.polygon))<1e-6)
                 throw std::runtime_error("degenerate V3 polygon");
         }
-        if (item.contains("coordinate") && !item.at("coordinate").is_null()) {
-            const auto& coordinate=item.at("coordinate");
+        if (item.contains(bbox) && !item.at(bbox).is_null()) {
+            const auto& coordinate=item.at(bbox);
             if (!coordinate.is_array() || coordinate.size()!=4) throw std::runtime_error("invalid V3 bbox");
             const double x0=numeric(coordinate[0]), y0=numeric(coordinate[1]);
             const double x1=numeric(coordinate[2]), y1=numeric(coordinate[3]);
@@ -119,5 +124,8 @@ std::vector<Box> parse_doclayout_v3(const Json& response, const Json& layout, in
         return a.source_index<b.source_index;
     });
     return result;
+}
+std::vector<Box> parse_doclayout_v3(const Json& response, const Json& layout, int width, int height) {
+    return parse_region_geometry(response, layout, width, height, false);
 }
 } // namespace omniocr

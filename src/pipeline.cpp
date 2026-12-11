@@ -1,7 +1,7 @@
 #include "omniocr/core.hpp"
 #include "omniocr/plugins.hpp"
 #include "recognition_pool.hpp"
-#include "memory_budget.hpp"
+#include "model_stage.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -23,6 +23,34 @@ uint64_t json_resident_bytes(const Json& value) {
     }
     return bytes;
 }
+uint64_t box_resident_bytes(const Box& b) {
+    using namespace memory;
+    auto bytes = add(mul(b.polygon.capacity(), sizeof(b.polygon[0])), add(b.type.capacity(), b.raw_type.capacity()));
+    return add(bytes, add(json_resident_bytes(b.provenance), json_resident_bytes(b.extensions)));
+}
+std::vector<Json> recognition_stages(const Json& route) {
+    if (route.contains("candidates")) {
+        std::vector<Json> stages;
+        for (const auto& item : route.at("candidates")) {
+            // Preserve custom route options, override with binding-specific choices.
+            auto stage = route;
+            stage.erase("candidates");
+            stage.update(item);
+            stages.push_back(std::move(stage));
+        }
+        return stages;
+    }
+    if (!route.contains("models")) return {route};
+    std::vector<Json> stages;
+    for (const auto& id : route.at("models")) {
+        auto stage = route;
+        stage["model"] = id;
+        if (route.contains("binding_ids") && route.at("binding_ids").contains(id.get<std::string>()))
+            stage["binding_id"] = route.at("binding_ids").at(id.get<std::string>());
+        stages.push_back(std::move(stage));
+    }
+    return stages;
+}
 struct BudgetedCrop {
     MemoryLease memory; // release after image and its storage are destroyed
     Image image;
@@ -30,23 +58,25 @@ struct BudgetedCrop {
 } // namespace
 uint64_t Pipeline::estimated_page_resident_bytes(int width, int height) const {
     using namespace memory;
-    const auto& layout = config_.at("layout");
     const auto pixels = uint64_t(width) * height;
-    Image input{width, height, {}};
+    const Image shape{width, height, {}};
     uint64_t bytes = mul(pixels, 3);
+    if (config_.contains("page_model")) {
+        const auto& stage = config_.at("page_model");
+        return add(bytes, stage_workspace(*models_, stage, shape, stage.value("prompt", "OCR:")));
+    }
+    const auto& layout = config_.at("layout");
     if (config_.contains("postprocess") && config_.at("postprocess").contains("composite") &&
         config_.at("postprocess").at("composite").value("enabled", false))
         bytes = add(bytes, mul(pixels, 3)); // masked redetection copy
-    if (layout.contains("image_size")) {
-        input.width = layout.at("image_size").at(0);
-        input.height = layout.at("image_size").at(1);
-        bytes = add(bytes, mul(uint64_t(input.width) * input.height, 3));
-    }
     const auto prompt = layout.value("prompt", layout.at("provider") == "mineru" ? "\nLayout Detection:" : "");
-    return add(bytes, models_->estimated_workspace_bytes(layout.at("model"), input, prompt.size()));
+    return add(bytes, stage_workspace(*models_, layout, shape, prompt));
 }
 Pipeline::Pipeline(Json config, ModelFactory factory) : config_(normalize_config(config)) {
     validate_config(config_);
+    if (config_.contains("routes")) for (const auto& [type, route] : config_.at("routes").items())
+        if (route.value("action", "recognize") == "recognize")
+            recognition_stages_.emplace(type, recognition_stages(route));
     models_ = std::make_unique<ModelRegistry>(config_.at("models"), std::move(factory));
     const auto settings = config_.value("execution", Json::object())
         .value("async_recognition", Json::object());
@@ -62,55 +92,60 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                             MemoryLease* budget, MemoryLease* result_budget) {
     CancellationScope page_scope(cancel.get());
     throw_if_cancelled();
+    if (config_.contains("page_model")) {
+        const auto& stage = config_.at("page_model");
+        std::array<int, 2> size;
+        auto raw = call_model_stage(*models_, stage, image, stage.value("prompt", "OCR:"), &size);
+        throw_if_cancelled();
+        Json geometry = stage;
+        geometry["provider"] = stage.at("adapter");
+        const auto space = stage.value("coordinates", "pixel");
+        // Block adapters use the same page-space transform as layout adapters.
+        // Text-only output always receives the full original page dimensions.
+        if (stage.at("adapter") != "page.markdown") {
+            if (space == "pixel" && size != std::array<int, 2>{image.width, image.height})
+                geometry["coordinates"] = "model_input";
+            if (geometry.value("coordinates", "pixel") == "model_input" && !geometry.contains("transform"))
+                geometry["image_size"] = size;
+        }
+        auto regions = decode_page(select_model_response(raw, stage), geometry, image.width, image.height);
+        throw_if_cancelled();
+        const auto id = stage.value("binding_id", stage.at("model").get<std::string>());
+        uint64_t retained = memory::add(512, memory::mul(regions.capacity(), sizeof(Region) + 512));
+        for (auto& region : regions) {
+            region.model = id;
+            if (result_budget) {
+                retained = memory::add(retained, box_resident_bytes(region.box));
+                retained = memory::add(retained, memory::add(region.text.capacity(), region.raw_text.capacity()));
+            }
+        }
+        if (result_budget) result_budget->retain(retained);
+        return Page{number, image.width, image.height, std::move(regions)};
+    }
     const auto execution = config_.value("execution", Json::object());
     const auto& layout = config_.at("layout");
     const auto& routes = config_.at("routes");
     const bool record = execution.value("on_error", "fail") == "record";
         auto detect = [&](const Image& original) {
-            Image small;
-            const Image* layout_image=&original;
-            if (layout.contains("image_size")) {
-                small=original.resize(layout.at("image_size").at(0),layout.at("image_size").at(1));
-                layout_image=&small;
-            }
-            Image limited;
-            const auto size=models_->input_size(layout.at("model"),*layout_image);
-            if (size[0]!=layout_image->width || size[1]!=layout_image->height) {
-                limited=layout_image->resize(size[0],size[1]);
-                layout_image=&limited;
-            }
-            auto response=models_->infer(layout.at("model"),*layout_image,
-                layout.value("prompt",layout.at("provider")=="mineru" ? "\nLayout Detection:" : ""));
-            Json coordinates=layout;
-            const auto space=layout.value("coordinates",std::string("pixel"));
-            if (space=="model_input" && !layout.contains("transform"))
-                coordinates["image_size"]={layout_image->width,layout_image->height};
-            if (space!="pixel" || (layout_image->width==original.width && layout_image->height==original.height))
-                return parse_layout(response,coordinates,original.width,original.height);
-            // Pixel-space detector output belongs to the actual model input.
-            // Map boxes and crop metadata back to the rendered page before OCR.
-            auto boxes=parse_layout(response,coordinates,layout_image->width,layout_image->height);
-            const double sx=double(original.width)/layout_image->width;
-            const double sy=double(original.height)/layout_image->height;
-            for (auto& box:boxes) {
-                box.bbox={box.bbox[0]*sx,box.bbox[1]*sy,box.bbox[2]*sx,box.bbox[3]*sy};
-                if (box.crop_bbox)
-                    box.crop_bbox=std::array<double,4>{(*box.crop_bbox)[0]*sx,(*box.crop_bbox)[1]*sy,
-                                                       (*box.crop_bbox)[2]*sx,(*box.crop_bbox)[3]*sy};
-                for (auto& point:box.polygon) {point[0]*=sx;point[1]*=sy;}
-            }
+            std::array<int, 2> size;
+            const auto prompt = layout.value("prompt", layout.at("provider") == "mineru" ? "\nLayout Detection:" : "");
+            auto raw = call_model_stage(*models_, layout, original, prompt, &size);
+            const auto& response = select_model_response(raw, layout);
+            Json coordinates = layout;
+            const auto space = layout.value("coordinates", "pixel");
+            if (space == "model_input" && !layout.contains("transform")) coordinates["image_size"] = size;
+            if (space != "pixel" || size == std::array<int, 2>{original.width, original.height})
+                return parse_layout(response, coordinates, original.width, original.height);
+            auto boxes = parse_layout(response, coordinates, size[0], size[1]);
+            for (auto& box : boxes)
+                map_box_pixels(box, double(original.width) / size[0], double(original.height) / size[1]);
             return boxes;
         };
         auto boxes=postprocess_boxes(detect(image),
             config_.value("postprocess",Json::object()),image,detect);
         if (result_budget) {
             uint64_t retained = memory::add(512, memory::mul(boxes.size(), sizeof(Region) + 512));
-            for (const auto& b : boxes) {
-                retained = memory::add(retained, memory::mul(b.polygon.capacity(), sizeof(b.polygon[0])));
-                retained = memory::add(retained, memory::add(b.type.capacity(), b.raw_type.capacity()));
-                retained = memory::add(retained, json_resident_bytes(b.provenance));
-                retained = memory::add(retained, json_resident_bytes(b.extensions));
-            }
+            for (const auto& b : boxes) retained = memory::add(retained, box_resident_bytes(b));
             result_budget->retain(retained);
         }
         if (budget) budget->shrink(image.rgb.capacity());
@@ -157,18 +192,20 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 stop = true;
             }
         };
+        const std::string wildcard = "*";
         auto work_one = [&](size_t i) {
             CancellationScope box_scope(cancel.get());
             Region& region = page.regions[i];
             try {
                 throw_if_cancelled();
                 region.box = std::move(boxes[i]);
+                const auto& type = routes.contains(region.box.type) ? region.box.type : wildcard;
                 const Json* route = nullptr;
-                if (routes.contains(region.box.type)) route = &routes.at(region.box.type);
-                else if (routes.contains("*")) route = &routes.at("*");
+                if (routes.contains(type)) route = &routes.at(type);
                 else throw std::runtime_error("no route for box type: " + region.box.type);
                 const auto action = route->value("action", std::string("recognize"));
                 if (action == "skip") return;
+                const auto* stages = action == "recognize" ? &recognition_stages_.at(type) : nullptr;
                 if (route->value("cropper", std::string("bbox_crop")) == "polygon_mask_crop" &&
                     region.box.polygon.empty() && route->value("crop_fallback", std::string{}) == "bbox_crop")
                     region.box.extensions["omniocr.crop_fallback"] = "bbox_crop";
@@ -190,14 +227,9 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                     uint64_t scratch = region.box.rotation ? base : 0;
                     if (action == "image" || route->value("save_crop", false))
                         scratch = std::max(scratch, add(mul(pixels, 32), 3 * MiB));
-                    if (action == "recognize") {
-                        const auto prompt = route->value("prompt", "Text Recognition:");
-                        const auto estimate = [&](const std::string& id) {
-                            scratch = std::max(scratch, models_->estimated_workspace_bytes(id, shape, prompt.size()));
-                        };
-                        if (route->contains("models")) for (const auto& id : route->at("models")) estimate(id);
-                        else estimate(route->at("model"));
-                    }
+                    if (stages) for (const auto& stage : *stages)
+                        scratch = std::max(scratch, stage_workspace(*models_, stage, shape,
+                            stage.value("prompt", "Text Recognition:")));
                     crop_budget = budget->reserve(box, add(base, scratch));
                 }
                 auto crop = crop_region(image, region.box, *route);
@@ -212,38 +244,32 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 }
                 if (action == "recognize") {
                     const auto bytes = crop.rgb.size();
-                    auto recognize = [&, i, route, owned = std::make_shared<BudgetedCrop>(BudgetedCrop{std::move(crop_budget), std::move(crop)})] {
+                    auto recognize = [&, i, stages, owned = std::make_shared<BudgetedCrop>(BudgetedCrop{std::move(crop_budget), std::move(crop)})] {
                         CancellationScope recognition_scope(cancel.get());
                         throw_if_cancelled();
                         if (stop.load()) throw Cancelled();
                         auto& region = page.regions[i];
-                        std::vector<std::string> candidates;
-                        if (route->contains("models")) candidates = route->at("models").get<std::vector<std::string>>();
-                        else candidates = {route->at("model").get<std::string>()};
                         std::string failures;
                         bool recognized = false;
-                        for (const auto& candidate : candidates) {
+                        for (const auto& stage : *stages) {
+                            const auto id = stage.value("binding_id", stage.at("model").get<std::string>());
                             try {
-                                auto result = models_->infer(candidate, owned->image, route->value("prompt", "Text Recognition:"));
+                                auto result = call_model_stage(*models_, stage, owned->image, stage.value("prompt", "Text Recognition:"));
                                 throw_if_cancelled();
                                 // A candidate is successful only after task-specific adapter decoding.
                                 // Malformed model output is handled by the same candidate fallback.
-                                auto decoded = decode_recognition(result, *route, region.box.type);
+                                auto decoded = decode_recognition(select_model_response(result, stage), stage, region.box.type);
                                 if (result_budget) result_budget->retain(memory::add(decoded.text.capacity(), decoded.raw_text.capacity()));
                                 region.raw_text = std::move(decoded.raw_text);
                                 region.text = std::move(decoded.text);
-                                // Expose the configured v2 model binding while leasing its
-                                // shared executor pool internally by candidate ID.
-                                if (route->contains("binding_ids") && route->at("binding_ids").contains(candidate))
-                                    region.model = route->at("binding_ids").at(candidate).get<std::string>();
-                                else region.model = route->value("binding_id", candidate);
+                                region.model = id;
                                 recognized = true;
                                 break;
                             } catch (const Cancelled&) { throw; }
                             catch (const memory::LimitError&) { throw; }
                             catch (const std::exception& e) {
                                 if (!failures.empty()) failures += "; ";
-                                failures += candidate + ": " + e.what();
+                                failures += id + ": " + e.what();
                             }
                         }
                         if (!recognized) throw std::runtime_error("all recognition models failed: " + failures);

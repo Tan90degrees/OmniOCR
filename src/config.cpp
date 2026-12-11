@@ -1,5 +1,6 @@
 #include "omniocr/core.hpp"
 #include "admission_aimd.hpp"
+#include "model_stage.hpp"
 #include "omniocr/plugins.hpp"
 #include <algorithm>
 #include <fstream>
@@ -240,7 +241,7 @@ void validate_config(const Json& c) {
                     "max_wait_ms must be less than acquire_timeout_ms");
             }
         }
-        if (backend == "vllm" || backend == "http_json") {
+        if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") {
             const auto url = m.at("endpoint").get<std::string>();
             require(url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0, "endpoint must be an HTTP(S) URL");
             positive(m, "timeout_seconds", 120, 3600);
@@ -249,6 +250,27 @@ void validate_config(const Json& c) {
             if (backend == "vllm") require(!m.at("model").get<std::string>().empty(), "missing served model name");
             if (backend == "vllm") require(!needs_batch,
                 "vLLM chat API has no native batch request; configure batching in vLLM serving instead");
+            if (m.contains("response_format"))
+                require(backend != "vllm" && (m.at("response_format") == "json" || m.at("response_format") == "text"),
+                    "response_format requires http_json or http_multipart and json or text");
+            if (backend == "http_multipart") {
+                require(!needs_batch && !m.contains("batch_endpoint"), "http_multipart supports single requests only");
+                const auto allowed_name = [](const std::string& field) {
+                    return !field.empty() && field.size() <= 128 &&
+                        field.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos;
+                };
+                const auto file = m.value("image_field", "file");
+                require(allowed_name(file), "invalid multipart image_field");
+                const auto fields = m.value("form_fields", Json::object());
+                require(fields.is_object(), "multipart form_fields must be an object");
+                if (m.contains("prompt_field")) {
+                    const auto field = m.at("prompt_field").get<std::string>();
+                    require(allowed_name(field) && field != file && !fields.contains(field),
+                        "invalid or duplicate multipart prompt_field");
+                }
+                for (const auto& [key, value] : fields.items())
+                    require(allowed_name(key) && key != file && value.is_primitive(), "invalid multipart form field: " + key);
+            }
             if (backend == "http_json" && needs_batch) {
                 const auto endpoint = m.at("batch_endpoint").get<std::string>();
                 require(endpoint.rfind("http://", 0) == 0 || endpoint.rfind("https://", 0) == 0,
@@ -277,36 +299,54 @@ void validate_config(const Json& c) {
             }
         }
     }
-    const auto& layout = c.at("layout");
-    const auto threshold = layout.value("score_threshold", 0.0);
-    require(threshold >= 0 && threshold <= 1, "layout score_threshold must be in [0,1]");
-    require(models.contains(layout.at("model").get<std::string>()), "unknown layout model");
-    const auto provider = layout.at("provider").get<std::string>();
-    const auto adapter = layout.value("adapter", provider);
-    require(has_layout_adapter(adapter), "unknown layout adapter " + adapter);
-    const auto coordinates = layout.value("coordinates", std::string("pixel"));
-    require(coordinates == "pixel" || coordinates == "normalized" ||
-            (adapter == "paddle.doclayout_v3.http" && coordinates == "model_input"), "invalid coordinates");
-    positive(layout, "max_boxes", 2000, 100000);
-    if (layout.contains("image_size")) {
-        auto size = layout.at("image_size").get<std::vector<int>>();
-        require(size.size() == 2 && size[0] > 0 && size[1] > 0 && size[0] <= 8192 && size[1] <= 8192, "invalid layout image_size");
-        require(provider == "mineru" || (adapter == "paddle.doclayout_v3.http" && coordinates == "model_input"),
-                "layout image_size requires MinerU or V3 model_input coordinates");
-    }
-    if (layout.contains("transform")) {
-        require(!models.at(layout.at("model").get<std::string>()).contains("input_resize"),
-                "layout explicit transform cannot be combined with model input_resize");
-        require(adapter == "paddle.doclayout_v3.http" && coordinates == "model_input" &&
-                layout.contains("image_size"),
-                "explicit transform requires V3 model_input and image_size");
-        const auto& transform=layout.at("transform");
-        require(transform.is_object() && transform.contains("matrix") &&
-                transform.at("matrix").is_array() && transform.at("matrix").size()==9,
-                "transform.matrix must have 9 numbers");
-        for (const auto& value:transform.at("matrix"))
-            require(value.is_number() && std::isfinite(value.get<double>()),
-                    "transform.matrix contains invalid value");
+    const bool single_stage = c.contains("page_model");
+    if (single_stage) {
+        require(!c.contains("layout") && !c.contains("routes"), "single-stage page_model cannot contain layout or routes");
+        const auto& stage = c.at("page_model");
+        validate_model_stage(stage);
+        require(models.contains(stage.at("model").get<std::string>()), "unknown page model");
+        require(has_page_adapter(stage.at("adapter").get<std::string>()), "unknown page adapter");
+        const auto coordinates = stage.value("coordinates", "pixel");
+        require(coordinates == "pixel" || coordinates == "normalized" || coordinates == "model_input",
+                "invalid page coordinates");
+        require(!stage.contains("image_size") && !stage.contains("transform"),
+                "page_model uses preprocess.resize and automatic coordinate mapping");
+        const auto threshold = stage.value("score_threshold", 0.);
+        require(threshold >= 0 && threshold <= 1, "page score_threshold must be in [0,1]");
+        positive(stage, "max_boxes", 2000, 100000);
+    } else {
+        const auto& layout = c.at("layout");
+        validate_model_stage(layout);
+        const auto threshold = layout.value("score_threshold", 0.0);
+        require(threshold >= 0 && threshold <= 1, "layout score_threshold must be in [0,1]");
+        require(models.contains(layout.at("model").get<std::string>()), "unknown layout model");
+        const auto provider = layout.at("provider").get<std::string>();
+        const auto adapter = layout.value("adapter", provider);
+        require(has_layout_adapter(adapter), "unknown layout adapter " + adapter);
+        const auto coordinates = layout.value("coordinates", std::string("pixel"));
+        require(coordinates == "pixel" || coordinates == "normalized" ||
+                (adapter == "paddle.doclayout_v3.http" && coordinates == "model_input"), "invalid coordinates");
+        positive(layout, "max_boxes", 2000, 100000);
+        if (layout.contains("image_size")) {
+            auto size = layout.at("image_size").get<std::vector<int>>();
+            require(size.size() == 2 && size[0] > 0 && size[1] > 0 && size[0] <= 8192 && size[1] <= 8192, "invalid layout image_size");
+            require(provider == "mineru" || (adapter == "paddle.doclayout_v3.http" && coordinates == "model_input"),
+                    "layout image_size requires MinerU or V3 model_input coordinates");
+        }
+        if (layout.contains("transform")) {
+            require(!models.at(layout.at("model").get<std::string>()).contains("input_resize"),
+                    "layout explicit transform cannot be combined with model input_resize");
+            require(adapter == "paddle.doclayout_v3.http" && coordinates == "model_input" &&
+                    layout.contains("image_size"),
+                    "explicit transform requires V3 model_input and image_size");
+            const auto& transform=layout.at("transform");
+            require(transform.is_object() && transform.contains("matrix") &&
+                    transform.at("matrix").is_array() && transform.at("matrix").size()==9,
+                    "transform.matrix must have 9 numbers");
+            for (const auto& value:transform.at("matrix"))
+                require(value.is_number() && std::isfinite(value.get<double>()),
+                        "transform.matrix contains invalid value");
+        }
     }
     const auto post=c.value("postprocess",Json::object());
     require(post.is_object(),"postprocess must be an object");
@@ -347,44 +387,60 @@ void validate_config(const Json& c) {
         bounded(section,"max_recovered_boxes",1,1000);
         bounded(section,"min_inner_text_chars",1,1000);
     }
-    const auto& routes = c.at("routes");
-    require(routes.is_object() && !routes.empty(), "routes must be a nonempty object");
-    for (const auto& [type, route] : routes.items()) {
-        if (route.contains("cropper")) {
-            const auto cropper = route.at("cropper").get<std::string>();
-            require(has_crop_adapter(cropper), "unknown cropper " + cropper);
-            if (route.contains("crop_fallback"))
-                require(cropper == "polygon_mask_crop" &&
-                        route.at("crop_fallback") == "bbox_crop", "invalid crop_fallback");
-            if (route.contains("mask_background")) {
-                const auto& color = route.at("mask_background");
-                require(color.is_number_integer() || color.is_number_unsigned(),
-                        "mask_background must be an integer");
-                if (color.is_number_unsigned())
-                    require(color.get<uint64_t>() <= 255, "mask_background out of range");
-                else require(color.get<int64_t>() >= 0 && color.get<int64_t>() <= 255,
-                             "mask_background out of range");
+    if (!single_stage) {
+        const auto& routes = c.at("routes");
+        require(routes.is_object() && !routes.empty(), "routes must be a nonempty object");
+        for (const auto& [type, route] : routes.items()) {
+            validate_model_stage(route);
+            if (route.contains("cropper")) {
+                const auto cropper = route.at("cropper").get<std::string>();
+                require(has_crop_adapter(cropper), "unknown cropper " + cropper);
+                if (route.contains("crop_fallback"))
+                    require(cropper == "polygon_mask_crop" &&
+                            route.at("crop_fallback") == "bbox_crop", "invalid crop_fallback");
+                if (route.contains("mask_background")) {
+                    const auto& color = route.at("mask_background");
+                    require(color.is_number_integer() || color.is_number_unsigned(),
+                            "mask_background must be an integer");
+                    if (color.is_number_unsigned())
+                        require(color.get<uint64_t>() <= 255, "mask_background out of range");
+                    else require(color.get<int64_t>() >= 0 && color.get<int64_t>() <= 255,
+                                 "mask_background out of range");
+                }
             }
-        }
-        if (route.contains("adapter"))
-            require(has_recognition_adapter(route.at("adapter").get<std::string>()),
-                    "unknown recognition adapter");
-        auto action = route.value("action", std::string("recognize"));
-        require(action == "recognize" || action == "skip" || action == "image", "invalid route action");
-        if (action == "recognize") {
-            const bool single = route.contains("model"), multiple = route.contains("models");
-            require(single != multiple, "recognition route must specify exactly one of model or models for " + type);
-            if (single) {
-                require(models.contains(route.at("model").get<std::string>()), "unknown route model for " + type);
-            } else {
-                const auto& choices = route.at("models");
-                require(choices.is_array() && !choices.empty(), "models must be a nonempty array for " + type);
-                std::set<std::string> seen;
-                for (const auto& choice : choices) {
-                    require(choice.is_string(), "route model IDs must be strings for " + type);
-                    const auto id = choice.get<std::string>();
-                    require(models.contains(id), "unknown route model " + id + " for " + type);
-                    require(seen.insert(id).second, "duplicate route model " + id + " for " + type);
+            if (route.contains("adapter"))
+                require(has_recognition_adapter(route.at("adapter").get<std::string>()),
+                        "unknown recognition adapter");
+            auto action = route.value("action", std::string("recognize"));
+            require(action == "recognize" || action == "skip" || action == "image", "invalid route action");
+            if (action == "recognize") {
+                const bool single = route.contains("model"), multiple = route.contains("models"),
+                           bound = route.contains("candidates");
+                require(int(single) + int(multiple) + int(bound) == 1,
+                    "recognition route must specify a model or a list of candidates for " + type);
+                if (single) {
+                    require(models.contains(route.at("model").get<std::string>()), "unknown route model for " + type);
+                } else if (bound) {
+                    const auto& choices = route.at("candidates");
+                    require(choices.is_array() && !choices.empty(), "route candidates must be a nonempty array");
+                    std::set<std::string> seen;
+                    for (const auto& choice : choices) {
+                        validate_model_stage(choice);
+                        require(models.contains(choice.at("model").get<std::string>()), "unknown candidate executor");
+                        require(has_recognition_adapter(choice.at("adapter").get<std::string>()),
+                            "unknown candidate recognition adapter");
+                        require(seen.insert(choice.at("binding_id").get<std::string>()).second, "duplicate route binding");
+                    }
+                } else {
+                    const auto& choices = route.at("models");
+                    require(choices.is_array() && !choices.empty(), "models must be a nonempty array for " + type);
+                    std::set<std::string> seen;
+                    for (const auto& choice : choices) {
+                        require(choice.is_string(), "route model IDs must be strings for " + type);
+                        const auto id = choice.get<std::string>();
+                        require(models.contains(id), "unknown route model " + id + " for " + type);
+                        require(seen.insert(id).second, "duplicate route model " + id + " for " + type);
+                    }
                 }
             }
         }

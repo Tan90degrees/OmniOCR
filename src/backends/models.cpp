@@ -39,6 +39,11 @@ public:
     Json infer(const Image& image, const std::string& prompt) override {
         last_tokens_ = 0;
         last_completion_tokens_ = 0;
+        if (config_.at("backend") == "http_multipart") {
+            auto fields = config_.value("form_fields", Json::object());
+            if (config_.contains("prompt_field")) fields[config_.at("prompt_field").get<std::string>()] = prompt;
+            return client_.post_multipart(image.png(), config_.value("image_field", "file"), fields);
+        }
         const auto data = "data:image/png;base64," + base64(image.png());
         if (config_.at("backend") == "http_json")
             return client_.post({{"image", data}, {"prompt", prompt}, {"width", image.width}, {"height", image.height}});
@@ -84,7 +89,7 @@ public:
 }
 std::unique_ptr<Model> make_legacy_model(const Json& config, size_t instance) {
     const auto backend = config.at("backend").get<std::string>();
-    if (backend == "vllm" || backend == "http_json") return std::make_unique<HttpModel>(config);
+    if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") return std::make_unique<HttpModel>(config);
     if (backend == "mock") return std::make_unique<MockModel>(config);
     if (backend == "onnx") return make_local_model(config, make_onnx_engine(config));
     if (backend == "acl") return make_local_model(config, make_acl_engine(config, instance));

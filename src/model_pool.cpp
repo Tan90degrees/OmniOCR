@@ -616,7 +616,7 @@ struct ModelRegistry::Impl {
                     else batch[i]->answer.set_value(std::move(responses[i]));
             }
         }
-        Json infer(const Image& image, const std::string& prompt) {
+        Json infer(const Image& image, const std::string& prompt, std::array<int, 2>* actual_size) {
             throw_if_cancelled();
             std::optional<Image> resized;
             const Image* input=&image;
@@ -625,6 +625,7 @@ struct ModelRegistry::Impl {
                 resized.emplace(image.resize(size[0],size[1]));
                 input=&*resized;
             }
+            if (actual_size) *actual_size = size;
             if (batching) {
                 auto request = std::make_shared<Request>();
                 request->input = {input, prompt};
@@ -823,11 +824,11 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory) : impl_(s
         auto pool = std::make_unique<Impl::Pool>();
         const auto backend = config.value("backend", std::string{});
         pool->fixed_workspace = config.value("memory_workspace_bytes", uint64_t(0));
-        if (backend == "vllm" || backend == "http_json") {
+        if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") {
             pool->workspace = Impl::Pool::Workspace::Http;
             pool->response_bytes = config.value("max_response_bytes", 16 * memory::MiB);
             pool->payload_overhead = config.value("parameters", Json::object()).dump().size() +
-                config.value("system_prompt", std::string{}).size();
+                config.value("system_prompt", std::string{}).size() + config.value("form_fields", Json::object()).dump().size();
         } else if (backend == "acl" || backend == "onnx") {
             pool->workspace = Impl::Pool::Workspace::Local;
             const auto& pre = config.at("preprocess");
@@ -1034,10 +1035,11 @@ uint64_t ModelRegistry::estimated_workspace_bytes(const std::string& id, const I
     }
     return add(add(bytes, 64 * 1024), pool.fixed_workspace);
 }
-Json ModelRegistry::infer(const std::string& id, const Image& image, const std::string& prompt) {
+Json ModelRegistry::infer(const std::string& id, const Image& image, const std::string& prompt,
+                          std::array<int, 2>* actual_size) {
     auto it = impl_->pools.find(id);
     if (it == impl_->pools.end()) throw std::runtime_error("unknown model: " + id);
-    return it->second->infer(image, prompt);
+    return it->second->infer(image, prompt, actual_size);
 }
 Json ModelRegistry::scheduler_metrics() {
     Json result = Json::object();
