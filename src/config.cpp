@@ -1,4 +1,5 @@
 #include "omniocr/core.hpp"
+#include "admission_aimd.hpp"
 #include "omniocr/plugins.hpp"
 #include <algorithm>
 #include <fstream>
@@ -427,7 +428,7 @@ void validate_config(const Json& c) {
         require(std::set<std::string>{"data_dir", "allowed_input_root", "host", "port", "api_key_env",
                                       "max_upload_bytes", "max_jobs", "max_active_jobs",
                                       "max_inflight_upload_bytes", "max_queued_page_bytes", "http_connections",
-                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget"}.count(key),
+                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd"}.count(key),
                 "unknown server setting: " + key);
     for (const auto* key : {"data_dir", "allowed_input_root", "api_key_env"})
         if (server.contains(key)) require(server.at(key).is_string() &&
@@ -445,6 +446,26 @@ void validate_config(const Json& c) {
     bounded(server, "connection_timeout_seconds", 1, 3600);
     bounded(server, "max_result_bytes", 1, 1ULL << 40);
     bounded(server, "max_asset_bytes", 1, 1ULL << 40);
+    if (server.contains("admission_aimd")) {
+        const auto& aimd = server.at("admission_aimd");
+        require(aimd.is_object(), "server.admission_aimd must be an object");
+        const std::set<std::string> counts{"min_concurrency", "initial_concurrency", "max_concurrency",
+            "additive_step", "min_samples"};
+        const std::set<std::string> timings{"window_ms", "sample_interval_ms", "settle_ms", "reprobe_ms", "cooldown_ms"};
+        const std::set<std::string> ratios{"min_throughput_gain", "backoff_ratio",
+            "memory_high_ratio", "memory_recover_ratio", "memory_stop_ratio"};
+        for (const auto& [key, value] : aimd.items()) {
+            if (counts.count(key)) bounded(aimd, key.c_str(), 1, 100000);
+            else if (timings.count(key)) bounded(aimd, key.c_str(), key == "settle_ms" ? 0 : 50, 3600000);
+            else if (ratios.count(key)) require(value.is_number(), "admission_aimd." + key + " must be numeric");
+            else if (key == "enabled") require(value.is_boolean(), "admission_aimd.enabled must be boolean");
+            else if (key == "cgroup_memory_path")
+                require(value.is_string() && fs::path(value.get<std::string>()).is_absolute(),
+                    "admission_aimd.cgroup_memory_path must be an absolute path");
+            else require(false, "unknown admission_aimd setting: " + key);
+        }
+        (void)AdmissionAimd::Settings(aimd, server.value("max_active_jobs", size_t(64)));
+    }
     if (server.contains("memory_budget")) {
         const auto& budget = server.at("memory_budget");
         require(budget.is_object(), "server.memory_budget must be an object");

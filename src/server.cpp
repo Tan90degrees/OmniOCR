@@ -1,6 +1,8 @@
 #include "omniocr/core.hpp"
 #include "box_pool.hpp"
 #include "document_reader.hpp"
+#include "admission_aimd.hpp"
+#include "cgroup_memory.hpp"
 #include <microhttpd.h>
 #include <algorithm>
 #include <atomic>
@@ -151,7 +153,7 @@ class ServerScheduler {
         std::string state = "queued", error;
         CancellationToken cancel = std::make_shared<std::atomic<bool>>(false);
         bool uploaded = false, reader_running = false, finalizer_running = false;
-        bool cleanup_queued = false, deleting = false;
+        bool cleanup_queued = false, deleting = false, failure_draining = false;
         size_t pages_running = 0;
         int priority = 0, pages_completed = 0, pages_queued = 0;
         uint64_t sequence = 0;
@@ -188,12 +190,15 @@ class ServerScheduler {
     std::condition_variable changed_;
     std::map<std::string, std::shared_ptr<Job>> jobs_;
     std::set<std::string> reservations_;
-    size_t active_jobs_ = 0, inflight_upload_bytes_ = 0;
+    size_t active_jobs_ = 0, draining_failed_jobs_ = 0, inflight_upload_bytes_ = 0;
     uint64_t admitted_ = 0, succeeded_ = 0, failed_ = 0, cancelled_ = 0, rejected_ = 0;
     // Completed jobs remain queryable, but never participate in scheduling.
     std::priority_queue<std::shared_ptr<Job>, std::vector<std::shared_ptr<Job>>, JobPriority> waiting_;
     std::deque<Pending> pages_;
     size_t queued_page_bytes_ = 0;
+    std::unique_ptr<AdmissionAimd> admission_;
+    std::thread admission_thread_;
+    std::condition_variable admission_changed_;
     std::vector<std::thread> threads_;
     std::thread cleanup_thread_;
     std::deque<std::shared_ptr<Job>> cleanup_queue_;
@@ -203,6 +208,30 @@ class ServerScheduler {
 
     static bool terminal(const std::string& state) {
         return state == "succeeded" || state == "failed" || state == "cancelled";
+    }
+    size_t admission_inflight_locked() const {
+        return active_jobs_ + reservations_.size() + draining_failed_jobs_;
+    }
+    void admission_update_locked() {
+        if (admission_) admission_->active(admission_inflight_locked());
+    }
+    void finish_failed_drain_locked(const std::shared_ptr<Job>& job) {
+        if (!job->failure_draining || job->reader_running || job->pages_running || job->finalizer_running) return;
+        job->failure_draining = false;
+        --draining_failed_jobs_;
+        admission_update_locked();
+    }
+    void govern_admission(const CgroupMemory& cgroup) {
+        const auto interval = std::chrono::milliseconds(admission_->sample_interval_ms());
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!admission_changed_.wait_for(lock, interval, [&] { return shutdown_; })) {
+            lock.unlock();
+            const auto [used, limit] = cgroup.sample();
+            const auto [overloads, waiting] = memory_ ? memory_->pressure() : std::pair<uint64_t, bool>{};
+            lock.lock();
+            if (shutdown_) return;
+            admission_->sample({used, limit, overloads, waiting});
+        }
     }
     Json status_locked(const Job& j) const {
         Json result = {{"id", j.id}, {"status", j.state}, {"priority", j.priority},
@@ -216,6 +245,7 @@ class ServerScheduler {
         return result;
     }
     bool finish_cancel_locked(const std::shared_ptr<Job>& job) {
+        finish_failed_drain_locked(job);
         if (job->state != "cancelling" || job->reader_running || job->pages_running ||
             job->finalizer_running || job->cleanup_queued)
             return false;
@@ -243,6 +273,7 @@ class ServerScheduler {
                 job->state = "cancelled";
                 ++cancelled_;
                 --active_jobs_;
+                admission_update_locked();
                 inflight_upload_bytes_ -= job->upload_bytes;
             }
             changed_.notify_all();
@@ -267,6 +298,11 @@ class ServerScheduler {
         job->cancel->store(true, std::memory_order_relaxed);
         ++failed_;
         --active_jobs_;
+        if (admission_ && (job->reader_running || job->pages_running || job->finalizer_running)) {
+            job->failure_draining = true;
+            ++draining_failed_jobs_;
+        }
+        admission_update_locked();
         inflight_upload_bytes_ -= job->upload_bytes;
         job->error = message;
         job->pages.clear();
@@ -312,6 +348,7 @@ class ServerScheduler {
                 job->state = "succeeded";
                 ++succeeded_;
                 --active_jobs_;
+                admission_update_locked();
                 inflight_upload_bytes_ -= job->upload_bytes;
             } else finish_cancel_locked(job);
         } catch (const std::exception& e) {
@@ -453,9 +490,12 @@ class ServerScheduler {
                     counted = false;
                     ready = false;
                     if (work.job->state != "cancelling" && !terminal(work.job->state)) {
+                        const bool good = admission_ && std::none_of(page.regions.begin(), page.regions.end(),
+                            [](const Region& region) { return !region.error.empty(); });
                         if (!work.job->pages.emplace(work.number, PageResult{std::move(retained), std::move(page)}).second)
                             throw std::runtime_error("duplicate PDF page number");
                         ++work.job->pages_completed;
+                        if (good) admission_->completed_page();
                         --work.job->outstanding;
                         ready = finalize_locked(work.job, done);
                     } else {
@@ -495,6 +535,15 @@ public:
         fs::permissions(options_.data_dir / "jobs", fs::perms::owner_all,
                         fs::perm_options::replace);
         try {
+            const auto settings = config.value("server", Json::object()).value("admission_aimd", Json::object());
+            const AdmissionAimd::Settings cfg(settings, options_.max_active_jobs);
+            if (cfg.enabled) {
+                CgroupMemory cgroup(settings.value("cgroup_memory_path", std::string{}));
+                const auto [used, limit] = cgroup.sample();
+                admission_ = std::make_unique<AdmissionAimd>(cfg);
+                admission_->sample({used, limit});
+                admission_thread_ = std::thread([this, cgroup = std::move(cgroup)] { govern_admission(cgroup); });
+            }
             for (int i = 0; i < options_.page_workers; ++i)
                 threads_.emplace_back([this] { page_worker(); });
             for (int i = 0; i < options_.document_workers; ++i)
@@ -507,6 +556,8 @@ public:
                 cleanup_shutdown_ = true;
             }
             changed_.notify_all();
+            admission_changed_.notify_one();
+            if (admission_thread_.joinable()) admission_thread_.join();
             for (auto& thread : threads_) thread.join();
             if (cleanup_thread_.joinable()) cleanup_thread_.join();
             throw;
@@ -519,6 +570,8 @@ public:
             for (auto& entry : jobs_) entry.second->cancel->store(true, std::memory_order_relaxed);
         }
         changed_.notify_all();
+        admission_changed_.notify_one();
+        if (admission_thread_.joinable()) admission_thread_.join();
         for (auto& worker : threads_) worker.join();
         { std::lock_guard<std::mutex> guard(mutex_); cleanup_shutdown_ = true; }
         changed_.notify_all();
@@ -536,15 +589,23 @@ public:
             ++rejected_;
             throw CapacityError(MHD_HTTP_SERVICE_UNAVAILABLE, "cumulative job limit reached");
         }
-        if (active_jobs_ + reservations_.size() >= options_.max_active_jobs) {
+        if (!admission_ && active_jobs_ + reservations_.size() >= options_.max_active_jobs) {
             ++rejected_;
             throw CapacityError(MHD_HTTP_TOO_MANY_REQUESTS, "active job limit reached");
+        }
+        if (admission_ && (admission_->critical() || admission_inflight_locked() >= admission_->limit())) {
+            ++rejected_;
+            const bool critical = admission_->critical();
+            admission_->rejection(critical);
+            throw CapacityError(MHD_HTTP_TOO_MANY_REQUESTS,
+                critical ? "container memory pressure" : "adaptive active job limit reached");
         }
         for (int tries = 0; tries < 10; ++tries) {
             std::string id = new_id();
             if (!jobs_.count(id) && !reservations_.count(id) &&
                 !fs::exists(options_.data_dir / "jobs" / id)) {
                 reservations_.insert(id);
+                admission_update_locked();
                 return id;
             }
         }
@@ -552,7 +613,10 @@ public:
     }
     void release_reservation(const std::string& id, size_t upload_bytes) {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (reservations_.erase(id)) inflight_upload_bytes_ -= upload_bytes;
+        if (reservations_.erase(id)) {
+            inflight_upload_bytes_ -= upload_bytes;
+            admission_update_locked();
+        }
     }
     bool charge_upload(size_t bytes) {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -675,6 +739,9 @@ public:
                 {"admitted_total", admitted_}, {"succeeded_total", succeeded_},
                 {"failed_total", failed_}, {"cancelled_total", cancelled_},
                 {"rejected_total", rejected_},
+                {"draining_failed_jobs", draining_failed_jobs_},
+                {"admission_aimd", admission_ ? admission_->metrics() :
+                    Json{{"enabled", false}, {"limit", options_.max_active_jobs}}},
                 {"memory_budget", memory_ ? memory_->metrics() : Json{{"enabled", false}}},
                 {"models", pipeline_.model_metrics()},
                 {"recognition", pipeline_.recognition_metrics()}};

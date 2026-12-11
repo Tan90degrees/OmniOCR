@@ -63,7 +63,7 @@ class Budget {
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::array<Usage, stages> usage_{};
-    uint64_t used_ = 0, peak_ = 0;
+    uint64_t used_ = 0, peak_ = 0, global_overloads_ = 0, global_waiters_ = 0;
 
     static Json status(const Usage& u) {
         return {{"bytes", u.bytes}, {"peak_bytes", u.peak}, {"leases", u.leases},
@@ -117,8 +117,10 @@ class Budget {
         observe(f, result, extra);
         if (extra > result_per_file_ - f.usage[result].bytes)
             reject(f, result, "file result exceeds retained byte limit");
-        if (extra > limits_[result] - usage_[result].bytes)
+        if (extra > limits_[result] - usage_[result].bytes) {
+            ++global_overloads_;
             reject(f, result, "global retained byte limit reached");
+        }
         charge(f, result, extra);
         lease.bytes_ += extra;
     }
@@ -150,11 +152,18 @@ public:
         if (!fits()) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
             ++total.waiting; ++local.waiting; ++total.waited; ++local.waited;
-            while (!fits() && !cancellation_requested() && std::chrono::steady_clock::now() < deadline)
+            while (!fits() && !cancellation_requested() && std::chrono::steady_clock::now() < deadline) {
+                const bool global = bytes > limits_[stage] - total.bytes;
+                if (global) ++global_waiters_;
                 cv_.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
+                if (global) --global_waiters_;
+            }
             --total.waiting; --local.waiting;
             throw_if_cancelled();
-            if (!fits()) reject(*file, stage, "wait timed out");
+            if (!fits()) {
+                if (bytes > limits_[stage] - total.bytes) ++global_overloads_;
+                reject(*file, stage, "wait timed out");
+            }
         }
         throw_if_cancelled();
         charge(*file, stage, bytes);
@@ -169,6 +178,10 @@ public:
     void set_page_count(File& file, int count) {
         std::lock_guard<std::mutex> lock(mutex_);
         file.pages_total = count;
+    }
+    std::pair<uint64_t, bool> pressure() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {global_overloads_, global_waiters_ != 0};
     }
     uint64_t retained(const File& file) const {
         std::lock_guard<std::mutex> lock(mutex_);

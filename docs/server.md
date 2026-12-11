@@ -160,6 +160,27 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 
 可将 [ACL + PaddleOCR-VL 示例](../configs/acl-paddle-vl-memory-budget.md) 合并到现有配置。首轮对照保持输入、DPI 和模型槽位不变，关联观察阶段等待、文件失败数、吞吐与 Pod 峰值。若容器仍有余量且某阶段持续等待，只增加该阶段额度；若文件频繁被同阶段拒绝，先比较其 `largest_request_bytes` 和 `limit_bytes`，区分单件超额与全局争抢。
 
+## 提取 API 的 AIMD 并发
+
+`server.admission_aimd.enabled: true` 启用单进程共享的文件准入窗口，覆盖 `POST /v1/jobs` 和 `POST /v1/jobs/upload`。上传预留、排队、处理、取消清理和仍在排空的失败任务都占窗口。达到窗口或临界内存水位时返回 **429** 和 `Retry-After: 1`；健康检查、状态查询、取消和结果下载照常执行。降窗只限制新任务，已有任务继续完成或清理。关闭时沿用固定 `max_active_jobs`。
+
+| 字段 | 默认 | 作用 |
+|---|---:|---|
+| `min_concurrency` / `initial_concurrency` / `max_concurrency` | 1 / min(4, 硬上限) / 硬上限 | 文件窗口范围，硬上限为 `server.max_active_jobs` |
+| `window_ms` / `min_samples` | 5000 / 8 | 观测窗口与有效完成页的最少样本 |
+| `sample_interval_ms` / `settle_ms` | 500 / 1000 | 压力采样周期、换挡后的稳定等待 |
+| `additive_step` / `min_throughput_gain` | 2 / 0.05 | 加法探测步长与最小吞吐收益 |
+| `backoff_ratio` / `cooldown_ms` | 0.7 / 3000 | 乘法回退比例及压力回退间隔 |
+| `reprobe_ms` | 30000 | 吞吐平台或回落后再次探测的最短间隔 |
+| `memory_recover_ratio` / `memory_high_ratio` / `memory_stop_ratio` | 0.75 / 0.85 / 0.95 | 内存恢复、高水位回退和停止准入水位 |
+| `cgroup_memory_path` | 自动发现 | 可选绝对目录，手动指定含 memory 控制文件的 cgroup |
+
+控制器用没有块级错误的完成页/秒估算吞吐。窗口至少有 60% 的时间占满且样本够用才探测（样本不足时可累计最多约六个窗口）：启动从小窗口倍增，收益不足退回前一档，稳定后按固定步长探测；吞吐明显下降或有压力时乘法回退。持续填满窗口产生的 429 是需求表现；单文件自身超预算、取消和无效文件也不会作为全局过载反馈。全局预算仍有人等待时暂停探测；全局预算等待超时或保留结果空间用尽会触发回退。
+
+内存采样读取 cgroup v2 `memory.current`/`memory.max` 或 v1 `memory.usage_in_bytes`/`memory.limit_in_bytes`，用可见层级中使用率最高的一层；会计入该层容器的进程、子进程与文件缓存。达到停止水位后降至高水位才恢复接受新任务；降至恢复水位且冷却完成才重新探测。没有可读取的有限 cgroup 上限时，指标会显示 `cgroup_memory_available=false`，控制器继续使用全局配额与吞吐信号。cgroup 用量上报及 AIMD 都有采样间隔，仍需保留容器内存余量并开启[按文件的内存预算](#按文件的内存预算)。
+
+`GET /v1/metrics` 的 `admission_aimd` 展示 `limit`、`inflight`、`phase`、`last_reason`、吞吐和饱和度、升降次数、拒绝次数及内存水位。固定页尺寸和文件组合做首轮对比，因为扫描大页与文本小页会带来不同的处理成本。异步作业入口 202 仅表示已接收，不用于计算提取吞吐。该窗口与现有 vLLM/HTTP 模型并发独立，多个副本各自持有窗口。
+
 ## 输入格式
 
 路径提交与二进制上传共用 [输入格式注册表](input-formats.md)，支持 PDF、扫描/拍摄图片（含多页 TIFF）、DOC/DOCX、PPT/PPTX、XLS/XLSX、RTF、ODT/ODS/ODP、EPUB、OFD、HTML/HTM、CSV。扩展名大小写不敏感。
