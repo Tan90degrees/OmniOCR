@@ -1,14 +1,11 @@
 #include "document_reader.hpp"
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
-#include <map>
 #include <poll.h>
-#include <regex>
 #include <set>
 #include <signal.h>
 #include <spawn.h>
@@ -195,53 +192,7 @@ void read_document_owned(const fs::path& input, const Json& settings, const Owne
             throw std::runtime_error("conversion produced no PDF for " + ext +
                                      " (check converter, encryption, IRM, corruption and fonts)");
     }
-    const auto pdf_bytes = hooks.page ? fs::file_size(pdf) : 0;
-    auto probe = hooks.input ? hooks.input(false, pdf_bytes) : MemoryLease{};
-    const auto info = run_process({settings.value("pdfinfo", "pdfinfo"), pdf.string()}, timeout);
-    std::smatch match;
-    if (!std::regex_search(info, match, std::regex(R"((?:^|\n)Pages:\s+(\d+))")))
-        throw std::runtime_error("cannot determine PDF page count");
-    const int count = std::stoi(match[1]);
-    if (count <= 0 || count > settings.value("max_pages", 1000)) throw std::runtime_error("PDF page count exceeds limit");
-    if (hooks.page_count) hooks.page_count(count);
-    const auto sizes = run_process({settings.value("pdfinfo", "pdfinfo"), "-f", "1", "-l", std::to_string(count), pdf.string()}, timeout);
-    const std::regex size_pattern(R"(Page\s+(\d+)\s+size:\s+([0-9.]+)\s+x\s+([0-9.]+)\s+pts)");
-    std::map<int, std::array<double, 2>> dimensions;
-    for (std::sregex_iterator it(sizes.begin(), sizes.end(), size_pattern), end; it != end; ++it)
-        dimensions[std::stoi((*it)[1])] = {std::stod((*it)[2]), std::stod((*it)[3])};
-    probe = {};
-    for (int page = 1; page <= count; ++page) {
-        throw_if_cancelled();
-        const auto prefix = temp.path / "page";
-        const auto dim = dimensions.find(page);
-        if (dim == dimensions.end()) throw std::runtime_error("cannot determine PDF page dimensions");
-        const auto [width, height] = dim->second;
-        if (width <= 0 || height <= 0 || !std::isfinite(width) || !std::isfinite(height))
-            throw std::runtime_error("invalid PDF page dimensions");
-        const auto edge = std::max(width, height);
-        const int dpi = settings.value("dpi", 150);
-        const int max_edge = int(std::sqrt(double(max_pixels)));
-        std::vector<std::string> args{settings.value("pdftoppm", "pdftoppm"), "-f", std::to_string(page), "-l", std::to_string(page),
-                                      "-singlefile", "-r", std::to_string(dpi)};
-        // -scale-to always rescales, including upscaling: use it only above the cap.
-        const auto scale = std::min(dpi / 72.0, max_edge / edge);
-        if (edge * dpi / 72.0 > max_edge) {
-            args.push_back("-scale-to"); args.push_back(std::to_string(max_edge));
-        }
-        args.push_back(pdf.string()); args.push_back(prefix.string());
-        auto lease = hooks.page ? hooks.page(int(std::ceil(width * scale)) + 2,
-            int(std::ceil(height * scale)) + 2, true, pdf_bytes) : MemoryLease{};
-        run_process(args, timeout);
-        const fs::path ppm = prefix.string() + ".ppm";
-        if (lease) {
-            // Recheck the actual renderer output before the in-process decode.
-            const auto [w, h] = read_image_dimensions(ppm, ImageLimits{max_pixels});
-            lease.require_at_least(hooks.decode_workspace_bytes(w, h));
-        }
-        auto image = Image::load(ppm, max_pixels);
-        fs::remove(ppm);
-        checked_consume(page, std::move(image), std::move(lease));
-    }
+    read_pdfium(pdf, settings, checked_consume, hooks);
 }
 void read_document(const fs::path& input, const Json& settings,
                    const std::function<void(int, const Image&)>& consume) {

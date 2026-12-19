@@ -1,5 +1,6 @@
 #include "omniocr/core.hpp"
 #include "box_pool.hpp"
+#include "document_reader.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -90,8 +91,8 @@ std::vector<BatchResult> Pipeline::run_batch(const std::vector<BatchJob>& jobs,
                 if (fs::exists(outputs[id]) && !fs::is_empty(outputs[id]))
                     throw std::runtime_error("output directory must be empty");
                 fs::create_directories(outputs[id]);
-                read_document(jobs[id].input, config_.value("document", Json::object()),
-                    [&](int number, const Image& image) {
+                read_document_owned(jobs[id].input, config_.value("document", Json::object()),
+                    [&](int number, Image&& image, MemoryLease) {
                         std::unique_lock<std::mutex> lock(mutex);
                         changed.wait(lock, [&] {
                             return abort || !results[id].error.empty() ||
@@ -99,7 +100,7 @@ std::vector<BatchResult> Pipeline::run_batch(const std::vector<BatchJob>& jobs,
                         });
                         if (abort || !results[id].error.empty())
                             throw std::runtime_error("document page processing cancelled");
-                        ready.push_back(Pending{id, number, jobs[id].priority, next_sequence++, image});
+                        ready.push_back(Pending{id, number, jobs[id].priority, next_sequence++, std::move(image)});
                         lock.unlock();
                         changed.notify_all();
                     });

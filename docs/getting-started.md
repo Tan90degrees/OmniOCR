@@ -18,12 +18,12 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-默认启用 CLI 和测试，关闭 ACL、ONNX、REST 服务；vLLM/HTTP 客户端可直接使用。CMake 优先使用已安装的 JSON 依赖，stb 使用固定提交；依赖未提供时需要联网下载。
+默认启用 CLI 和测试，关闭 ACL、ONNX、REST 服务；vLLM/HTTP 客户端可直接使用。CMake 优先使用已安装的 JSON 依赖，PDFium 使用固定版本及 SHA256 校验的 Linux glibc SDK，stb 使用固定提交；依赖未提供时需要联网下载。
 
 图片演示无需 PDF/Office 转换器。处理 PDF、Office 或其他格式时，按 [输入格式](input-formats.md) 安装对应依赖；例如 Ubuntu 的 PDF/Office：
 
 ```bash
-sudo apt-get install -y poppler-utils libreoffice
+sudo apt-get install -y libreoffice
 ```
 
 ### 离线依赖
@@ -32,6 +32,7 @@ sudo apt-get install -y poppler-utils libreoffice
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DPDFIUM_ROOT=/opt/deps/pdfium \
   -DSTB_INCLUDE_DIR=/opt/deps/stb \
   -DNLOHMANN_JSON_INCLUDE_DIR=/opt/deps/json/include
 cmake --build build -j4

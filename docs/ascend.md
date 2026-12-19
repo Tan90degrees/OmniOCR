@@ -43,7 +43,7 @@ atc --framework=5 --model=MODEL.onnx --output=MODEL \
 |---|---|
 | 默认 C++ 构建与核心测试 | 已通过 |
 | Paddle/MinerU HTTP 请求协议、裁剪与输出 | 使用本地模拟服务，已通过 |
-| Word/PPT/Excel 与 PDF 的实际转换 | 使用 LibreOffice/Poppler，已通过 |
+| Word/PPT/Excel 与 PDF 的实际转换 | 使用 LibreOffice/PDFium，需按目标系统复测 |
 | ONNX C++ 编译和真实推理 | 已通过，测试使用生成的小图，不代表真实 OCR 精度 |
 | ACL 编译、OM 模型加载、NPU 推理 | 用户在 EulerOS 2.0 SP13 / Ascend 310P3 上报告 DocLayout_21label_infer OM 实机通过；详见下方验证记录 |
 | 真实模型 OCR（DocLayout + OvisOCR2） | 用户报告端到端生成真实 OCR 结果；本记录不等于 MinerU/Paddle 权重已验证或精度评测完成 |

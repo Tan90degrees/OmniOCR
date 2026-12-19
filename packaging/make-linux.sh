@@ -27,13 +27,11 @@ fi
 cp -a "$root/configs/." "$dest/configs/"
 cp -a "$root/docs/." "$dest/docs/"
 cp -a "$root/README.md" "$dest/"
-for name in pdfinfo pdftoppm; do
-  path="$(command -v "$name")"
-  cp -L "$path" "$dest/bin/$name"
-done
-# Bundle document conversion and PDF data. The host remains responsible for glibc.
+cmake --install "$stage" --prefix "$dest" --component pdfium
+# Bundle Office export only. Omit the separate PDF import executable.
 cp -a /usr/lib/libreoffice "$dest/lib/libreoffice"
-for directory in /usr/share/libreoffice /usr/share/poppler /usr/share/fonts /etc/libreoffice; do
+rm -f "$dest/lib/libreoffice/program/xpdfimport"
+for directory in /usr/share/libreoffice /usr/share/fonts /etc/libreoffice; do
   if [[ -d "$directory" ]]; then
     mkdir -p "$dest/rootfs$(dirname "$directory")"
     cp -a "$directory" "$dest/rootfs$directory"
@@ -84,4 +82,4 @@ build_ubuntu=24.04
 local_backends=HTTP/vLLM,Mock (ACL=OFF,ONNX=OFF)
 glibc=host-compatible-required
 EOF
-(cd "$dest" && find bin lib configs docs rootfs PACKAGE-INFO -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+(cd "$dest" && find bin lib share configs docs rootfs PACKAGE-INFO -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

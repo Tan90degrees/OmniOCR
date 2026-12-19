@@ -20,8 +20,10 @@
 | `document.image_limits.max_pixels` | 100000000 | PNG/JPEG/BMP/PPM/PGM/TGA 和 TIFF 每页的像素上限，范围 1–200000000；优先于显式 `document.max_pixels` |
 | `document.image_limits.max_width/max_height` | 不限制 | 图片文件宽/高上限，各可配置 1–100000 |
 | `document.max_pages` | 1000 | 超过则整份拒绝，不静默截断 |
-| `document.timeout_seconds` | 120 | 每次转换/渲染命令的超时 |
-| `document.soffice/pdfinfo/pdftoppm` | 对应命令名 | 可指定可执行文件绝对路径 |
+| `document.timeout_seconds` | 120 | 每次转换、PDF 探测、单页渲染及传输的独立超时，不含排队 |
+| `document.pdfium_workers` | 4 | PDFium 常驻进程上限（1–32），按需启动，跨文件复用 |
+| `document.pdfium_max_documents` | 256 | 每个进程处理指定文档数后轮换（1–100000） |
+| `document.soffice` | 对应命令名 | 可指定可执行文件绝对路径 |
 | `document.ebook_convert` | `ebook-convert` | EPUB → PDF，可执行文件路径（不是 shell 命令） |
 | `document.ofd_converter` | `omniocr-ofd-to-pdf` | OFD → PDF，见 [输入格式](input-formats.md) |
 | `document.csv_delimiter` | `,` | CSV 分隔符：逗号、分号、tab 或竖线 |

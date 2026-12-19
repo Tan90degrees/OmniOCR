@@ -122,6 +122,13 @@ curl -X DELETE -H "Authorization: Bearer $OCR_API_KEY" \
 
 ## 调度和部署边界
 
+PDF 渲染由[独立进程池](input-formats.md#pdfium-进程池)执行。高并发多文件场景可先设
+`execution.document_workers=8`、`document.pdfium_workers=4`，观察 `/v1/metrics` 的 `pdfium`：
+`active/peak_active/waiting` 是占用、峰值和排队会话数（会话可处于页面背压中），
+`starts/recycled/discarded/timeouts` 是累计启动、计划轮换、异常丢弃和执行超时次数；
+用窗口增量 `Δrender_us / Δpages` 估算单页渲染及传输微秒数，`wait_us` 是累计进程等待时间。
+同时观察 Pod 总内存、页队列与 OCR 吞吐，主进程 RSS 不包含子进程。
+
 `execution.document_workers`（默认 2）控制同时进行文件读取、PDF 渲染、Office 转换的文档数，按待处理文件优先级领取任务；`execution.max_queued_pages`（默认 2）约束就绪页面队列；`server.max_queued_page_bytes`（默认 256 MiB）约束队列中的 RGB 字节，超过单页限制的渲染页使所属任务失败。读取线程将页面所有权移交给队列，避免整页拷贝；为兼容现有采集端，`reserved_page_bytes` 字段仍返回 0。`execution.page_workers`（默认取 `execution.workers`，否则 4）限制同时在处理的页面数；`execution.box_workers`（默认 1，范围 1–128）是**所有页面共享**的 BOX 工作线程数，设置为大于 1 时单页多个 BOX 能同时识别，不会为每页再创建一套 BOX 线程。每页最多向全局池提交 `min(BOX 数, box_workers)` 个任务；布局仍先在页面线程完成。各模型还受自己的 `max_concurrent_requests`（默认 `instances`）限制。高优先级文件的**已就绪页面**优先取得空闲页面线程；BOX 池的排队不继承文件优先级。每个文件按页号和 BOX 原顺序汇总结果，文件失败不会中断其他任务；断开 HTTP 连接不取消已提交任务。
 
 旧的 `max_queued_page_bytes` 只控制就绪队列，不包含正在转换的子进程、读取线程当前页、正在推理的页面、BOX 裁剪图像和结果缓冲。需结合 `document-workers`、`page-workers`、`box-workers`、`document.max_pixels` 和容器内存预算设置，不能将该值直接当作进程 RSS 上限。HTTP 当前使用每连接一个服务线程，`server.http_connections` 默认 128、可配 16–1024；提高该值会增加线程/FD 占用。`server.connection_timeout_seconds` 默认 30、范围 1–3600；`server.max_result_bytes` 默认 64 MiB（JSON/Markdown），`server.max_asset_bytes` 默认 128 MiB（PNG），两者范围 1 字节至 1 TiB。应在活跃任务上限之外留出状态轮询和结果下载连接。
@@ -150,13 +157,13 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 | `pdf_base_bytes` | 32 MiB | PDF 工具与探测工作区基数 |
 | `conversion_base_bytes` / `conversion_expansion_multiplier` | 128 MiB / 6 | `基数 + 倍数 × max(文件字节, ZIP 目录声明的解压字节)` |
 
-页面预算在调用渲染器或分配像素缓冲前预留，按 PDF 页尺寸、DPI、缩放上限或图片实际宽高计算。正式解码前复查 PDF 渲染输出尺寸。渲染临时区在移交页面时归还；版面结束归还版面工作区，原页配额直到该页 OCR 完成才归还。BOX 按裁剪和旋转后的尺寸，以及每个备选模型的实际 `input_resize` 计算，计入 PNG、Base64、HTTP 响应或本地张量工作区。可用 `models.<id>.memory_workspace_bytes` 加上实测的单请求 Host 临时内存。BOX 和页面工作线程数仍是并发的硬上限，阶段配额会随任务大小进一步收紧并发。
+页面预算在调用渲染器或分配像素缓冲前预留，按 PDF 页尺寸、DPI、缩放上限或图片实际宽高计算。PDFium 仅在获得配额后按指定尺寸渲染，直接传回固定长度 RGB。渲染临时区在移交页面时归还；版面结束归还版面工作区，原页配额直到该页 OCR 完成才归还。BOX 按裁剪和旋转后的尺寸，以及每个备选模型的实际 `input_resize` 计算，计入 PNG、Base64、HTTP 响应或本地张量工作区。可用 `models.<id>.memory_workspace_bytes` 加上实测的单请求 Host 临时内存。BOX 和页面工作线程数仍是并发的硬上限，阶段配额会随任务大小进一步收紧并发。
 
 单次申请超过阶段容量会立即失败。临时不足会等待至超时；取消会退出等待并在对应分配释放后归还配额。结果额度不足时会直接使任务失败，以避免文件各自持有部分结果并互相等待。跨页合并和序列化使用独立配额，因此可以释放已经占满的结果区。
 
 `GET /v1/metrics` 的 `memory_budget` 显示全局和各阶段的 `bytes`、`peak_bytes`、`limit_bytes`、`leases`、`waiting`、`waited_total`、`rejected_total` 及最大的单次申请 `largest_request_bytes`（包括拒绝的申请）。`GET /v1/jobs/<id>` 在启用时返回同样口径的文件级指标，以及源文件字节、ZIP 声明解压字节和已探测页数。文件总峰值用于看实际同时持有的配额；不能用各阶段峰值相加代替它。
 
-这是 Host 内存的调度预算。像素缓冲可从尺寸计算，第三方子进程、解码器、通用 JSON 解析、插件与运行时内部工作区仍需实测校准；ZIP 声明值是估算输入，ZIP64 和无法读取的目录按源文件字节回退。模型常驻区、设备内存、容器页缓存、线程栈和 allocator 滞留需另外留空间。部署时先用 `容器上限 − 常驻基线 − 未计量开销 − 安全余量` 得到可分配总量，再将其分给五个阶段。对 Poppler 或 Office 峰值需要强制隔离时，应给转换进程使用独立的 cgroup 限额；当前实现给它们预约额度，但不限制第三方分配器本身。
+这是 Host 内存的调度预算。像素缓冲可从尺寸计算，第三方子进程、解码器、通用 JSON 解析、插件与运行时内部工作区仍需实测校准；ZIP 声明值是估算输入，ZIP64 和无法读取的目录按源文件字节回退。模型常驻区、设备内存、容器页缓存、线程栈和 allocator 滞留需另外留空间。部署时先用 `容器上限 − 常驻基线 − 未计量开销 − 安全余量` 得到可分配总量，再将其分给五个阶段。对 PDFium 或 Office 峰值需要强制隔离时，应给转换进程使用独立的 cgroup 限额；当前实现给它们预约额度，但不限制第三方分配器本身。
 
 可将 [ACL + PaddleOCR-VL 示例](../configs/acl-paddle-vl-memory-budget.md) 合并到现有配置。首轮对照保持输入、DPI 和模型槽位不变，关联观察阶段等待、文件失败数、吞吐与 Pod 峰值。若容器仍有余量且某阶段持续等待，只增加该阶段额度；若文件频繁被同阶段拒绝，先比较其 `largest_request_bytes` 和 `limit_bytes`，区分单件超额与全局争抢。
 

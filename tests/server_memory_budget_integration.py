@@ -18,7 +18,7 @@ from server_integration import finished, ready, request
 
 
 @contextmanager
-def server(binary, root, config):
+def server(binary, root, config, *, with_pid=False):
     with tempfile.TemporaryDirectory(dir=root) as folder:
         state = Path(folder)
         (state / 'config.json').write_text(json.dumps(config))
@@ -32,7 +32,7 @@ def server(binary, root, config):
             proc = subprocess.Popen(cmd, stdout=log, stderr=log)
             try:
                 ready(base, proc)
-                yield base
+                yield (base, proc.pid) if with_pid else base
             except BaseException:
                 log.seek(0)
                 print(log.read(), file=sys.stderr)

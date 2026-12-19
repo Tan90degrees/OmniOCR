@@ -4,7 +4,7 @@
 
 由 GitHub Actions 的 **Linux x64 and ARM64 offline packages** 工作流使用两种原生 Runner 分别构建，产生两个独立可下载的 Artifact：`omniocr-linux-x64-offline`（`x86_64`）和 `omniocr-linux-arm64-offline`（`aarch64`）。两个包均包含各自架构的 `omniocr`、
 可选 REST 服务可执行程序 `omniocr-server`、其启动脚本 `server.sh`、
-程序依赖的非 glibc 共享库、Poppler 的 `pdfinfo`/`pdftoppm`、LibreOffice、
+程序依赖的非 glibc 共享库、PDFium 独立渲染进程、动态库与许可声明、LibreOffice、
 配置与文档、`run.sh`、`verify.sh`。不包含模型权重、NPU 驱动和 CANN。
 
 运行环境：与下载产物一致的 Linux x86_64 或 AArch64、与出包环境兼容的 glibc（两种架构的构建基线均为 Ubuntu 24.04）；执行模型需另行提供服务或模型文件。LibreOffice 的字体、
