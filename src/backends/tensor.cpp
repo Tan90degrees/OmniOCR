@@ -6,6 +6,8 @@
 #include <stdexcept>
 
 namespace omniocr {
+Image resize_v4(const Image&);
+std::vector<Json> decode_v4(const std::vector<Tensor>&, const std::vector<Model::BatchInput>&, size_t, const Json&);
 namespace {
 size_t elements(const std::vector<int64_t>& shape) {
     size_t count = 1;
@@ -76,6 +78,8 @@ public:
             }
         const auto outputs = engine_->run(combined);
         const auto& decoder = config_.at("decoder");
+        if (decoder.at("type") == "pp_doclayout_v4")
+            return decode_v4(outputs, inputs, physical, decoder);
         const size_t output_index = decoder.value("output_index", size_t(0));
         if (output_index >= outputs.size()) throw std::runtime_error("decoder output index out of range");
         const auto& output = outputs[output_index];
@@ -115,7 +119,9 @@ std::vector<Tensor> preprocess(const Image& image, const Json& config) {
     for (int i = 0; i < 3; ++i)
         if (!std::isfinite(mean[i]) || !std::isfinite(stddev[i]) || stddev[i] <= 0 || !std::isfinite(scale))
             throw std::runtime_error("invalid image normalization");
-    auto resized = image.resize(width, height);
+    const bool v4 = config.contains("decoder") && config.at("decoder").value("type", "") == "pp_doclayout_v4";
+    if (v4 && (width != 800 || height != 800)) throw std::runtime_error("V4 expects 800x800");
+    auto resized = v4 ? resize_v4(image) : image.resize(width, height);
     const auto color = p.value("color", std::string("rgb"));
     if (color != "rgb" && color != "bgr") throw std::runtime_error("color must be rgb or bgr");
     std::vector<Tensor> tensors;
@@ -142,6 +148,11 @@ std::vector<Tensor> preprocess(const Image& image, const Json& config) {
 }
 Json decode_tensors(const std::vector<Tensor>& outputs, const Image& image, const Json& config) {
     const auto& d = config.at("decoder");
+    if (d.at("type") == "pp_doclayout_v4") {
+        Model::BatchInput input{};
+        input.image = &image;
+        return decode_v4(outputs, {input}, 1, d).front();
+    }
     const size_t index = d.value("output_index", size_t(0));
     if (index >= outputs.size()) throw std::runtime_error("decoder output index out of range");
     const auto& t = outputs[index];

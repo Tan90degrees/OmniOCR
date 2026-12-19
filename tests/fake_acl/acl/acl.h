@@ -4,7 +4,7 @@
 
 using aclError = int;
 constexpr aclError ACL_SUCCESS = 0;
-constexpr int ACL_FLOAT = 0;
+constexpr int ACL_FLOAT = 0, ACL_INT32 = 3, ACL_INT64 = 9;
 constexpr int ACL_MEM_MALLOC_NORMAL_ONLY = 0;
 enum aclrtRunMode { ACL_HOST, ACL_DEVICE };
 enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE, ACL_MEMCPY_DEVICE_TO_HOST };

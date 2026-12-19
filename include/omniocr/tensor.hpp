@@ -5,7 +5,7 @@ namespace omniocr {
 struct Tensor {
     std::string name;
     std::vector<int64_t> shape;
-    // Initial codecs accept float32 tensors; other dtypes fail explicitly.
+    // Float tensors; V4 also uses small integer counts and query IDs converted to float.
     std::vector<float> data;
 };
 class TensorEngine {

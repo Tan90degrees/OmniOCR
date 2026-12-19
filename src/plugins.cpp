@@ -25,6 +25,7 @@ struct Registry {
         };
         for (const auto& name : {"paddle", "normalized", "mineru"}) layout.emplace(name, legacy);
         layout.emplace("paddle.doclayout_v3.http", parse_doclayout_v3);
+        layout.emplace("paddle.doclayout_v4", parse_doclayout_v3);
         preprocessors.emplace("grayscale", [](Image& image, const Json&) {
             for (size_t i = 0; i < image.rgb.size(); i += 3) {
                 const auto gray = uint8_t((77 * image.rgb[i] + 150 * image.rgb[i+1] + 29 * image.rgb[i+2] + 128) >> 8);

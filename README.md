@@ -112,6 +112,7 @@ ctest --test-dir build --output-on-failure
 | [快速上手](docs/getting-started.md) | 构建、离线依赖、首个任务、CLI 与 REST 演示 |
 | [输入格式](docs/input-formats.md) | 全部文件类型、转换器安装与内容边界 |
 | [配置与模型适配](docs/configuration.md) | 模型池、BOX 路由、fallback、后端协议、JSON 结果 |
+| [PP-DocLayoutV4 本地推理](docs/doclayout-v4.md) | 官方 ONNX、昇腾 OM 接口、四边形和阅读顺序、PaddleOCR-VL 路由 |
 | [插件与 PP-DocLayoutV3](docs/plugins.md) | v2 配置、轮廓裁剪、C ABI 插件与能力边界 |
 | [REST API](docs/server.md) | 启动、上传、路径提交、状态/结果、容量限制 |
 | [批处理](docs/batch.md) | 任务清单、优先级、并发参数和退出码 |

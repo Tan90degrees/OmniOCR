@@ -280,7 +280,24 @@ void validate_config(const Json& c) {
         if (backend == "onnx" || backend == "acl") {
             require(!m.at("path").get<std::string>().empty(), "missing model path");
             auto decoder = m.at("decoder").at("type").get<std::string>();
-            require(decoder == "ctc" || decoder == "paddle_layout", "unsupported tensor decoder");
+            require(decoder == "ctc" || decoder == "paddle_layout" || decoder == "pp_doclayout_v4",
+                    "unsupported tensor decoder");
+            if (decoder == "pp_doclayout_v4") {
+                const auto& d = m.at("decoder");
+                if (d.contains("output_indices")) {
+                    const auto& slots = d.at("output_indices");
+                    require(slots.is_array() && slots.size() == 5, "V4 requires five output_indices");
+                    std::set<size_t> used;
+                    for (const auto& slot : slots)
+                        require(slot.is_number_integer() && slot >= 0 && used.insert(slot.get<size_t>()).second,
+                                "invalid or duplicate V4 output index");
+                }
+                require(!d.contains("layout_nms") || d.at("layout_nms").is_boolean(), "invalid V4 layout_nms");
+                const auto threshold = m.at("decoder").value("score_threshold", .5);
+                require(threshold >= 0 && threshold <= 1, "invalid V4 score threshold");
+                require(m.at("preprocess").at("width") == 800 && m.at("preprocess").at("height") == 800,
+                        "PP-DocLayoutV4 requires 800x800");
+            }
             positive(m.at("preprocess"), "width", 0, 8192);
             positive(m.at("preprocess"), "height", 0, 8192);
             const auto& inputs = m.at("inputs");
@@ -322,6 +339,12 @@ void validate_config(const Json& c) {
         require(models.contains(layout.at("model").get<std::string>()), "unknown layout model");
         const auto provider = layout.at("provider").get<std::string>();
         const auto adapter = layout.value("adapter", provider);
+        const auto& executor = models.at(layout.at("model").get<std::string>());
+        if (executor.contains("decoder") && executor.at("decoder").is_object() &&
+            executor.at("decoder").value("type", "") == "pp_doclayout_v4")
+            require(adapter == "paddle.doclayout_v4" && layout.value("coordinates", "pixel") == "pixel" &&
+                    !executor.contains("input_resize") && !layout.contains("preprocess"),
+                    "V4 requires paddle.doclayout_v4 in page pixels without extra resizing");
         require(has_layout_adapter(adapter), "unknown layout adapter " + adapter);
         const auto coordinates = layout.value("coordinates", std::string("pixel"));
         require(coordinates == "pixel" || coordinates == "normalized" ||
