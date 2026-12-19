@@ -12,6 +12,8 @@ struct DocumentReadHooks {
 };
 void read_document_owned(const fs::path&, const Json&, const OwnedPageConsumer&,
                          const DocumentReadHooks& = {});
+Json pdfium_metrics();
+void read_pdfium(const fs::path&, const Json&, const OwnedPageConsumer&, const DocumentReadHooks&);
 void read_tiff_owned(const fs::path&, const Json&, const OwnedPageConsumer&,
                      const DocumentReadHooks&);
 std::array<int, 2> read_image_dimensions(const fs::path&, const ImageLimits&);

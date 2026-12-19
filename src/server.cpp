@@ -743,6 +743,7 @@ public:
                 {"admission_aimd", admission_ ? admission_->metrics() :
                     Json{{"enabled", false}, {"limit", options_.max_active_jobs}}},
                 {"memory_budget", memory_ ? memory_->metrics() : Json{{"enabled", false}}},
+                {"pdfium", pdfium_metrics()},
                 {"models", pipeline_.model_metrics()},
                 {"recognition", pipeline_.recognition_metrics()}};
     }

@@ -10,7 +10,10 @@ esac
 [[ "$(uname -m)" == "$expected_machine" ]] || {
   echo "$arch package cannot run on $(uname -m) (expected $expected_machine)" >&2; exit 1;
 }
-for binary in bin/omniocr bin/omniocr-server; do
+test -x bin/omniocr-pdfium-worker
+test -s lib/libpdfium.so
+test -s share/pdfium/licenses/pdfium.txt
+for binary in bin/omniocr bin/omniocr-server bin/omniocr-pdfium-worker lib/libpdfium.so; do
   if [[ -e "$binary" ]]; then
     readelf -h "$binary" | grep -F "Machine:" | grep -F "$elf_pattern" >/dev/null || {
       echo "unexpected ELF machine in $binary" >&2; exit 1;

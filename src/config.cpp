@@ -563,6 +563,8 @@ void validate_config(const Json& c) {
         bounded(budget, "conversion_expansion_multiplier", 1, 128);
     }
     const auto doc = c.value("document", Json::object());
+    positive(doc, "pdfium_workers", 4, 32);
+    positive(doc, "pdfium_max_documents", 256, 100000);
     positive(doc, "dpi", 150, 1200);
     positive(doc, "max_pages", 1000, 100000);
     positive(doc, "timeout_seconds", 120, 3600);
@@ -578,7 +580,7 @@ void validate_config(const Json& c) {
     const auto delimiter = doc.value("csv_delimiter", std::string(","));
     require(delimiter == "," || delimiter == ";" || delimiter == "\t" || delimiter == "|",
             "csv_delimiter must be comma, semicolon, tab or pipe");
-    for (const auto* key : {"soffice", "pdfinfo", "pdftoppm", "ebook_convert", "ofd_converter"}) {
+    for (const auto* key : {"soffice", "ebook_convert", "ofd_converter"}) {
         if (doc.contains(key)) {
             require(doc.at(key).is_string(), std::string(key) + " must be an executable path");
             const auto executable = doc.at(key).get<std::string>();

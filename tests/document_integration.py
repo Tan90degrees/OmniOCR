@@ -1,4 +1,4 @@
-"""Real LibreOffice/Poppler integration; fixture OCR deliberately uses mock models."""
+"""Real LibreOffice/PDFium integration; fixture OCR deliberately uses mock models."""
 import json
 import shutil
 import subprocess
@@ -12,7 +12,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 
 def run(binary):
-    assert shutil.which('soffice') and shutil.which('pdftoppm') and shutil.which('pdfinfo')
+    assert shutil.which('soffice')
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         doc = Document()

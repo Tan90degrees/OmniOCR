@@ -9,7 +9,8 @@
 | 入口 | 覆盖内容 | 条件与边界 |
 |---|---|---|
 | `ctest` | 核心逻辑、共享实例池、并发组批/尾批/排队超时、布局框过滤/优先级/复合框涂白补检、三页 HTML 表格合并、ACL stream 调用顺序/锁页缓冲/并行句柄/异常回收、HTTP 连接复用、fallback、输出解码 | 后处理使用构造框与模拟识别，须用真实版面标注和跨页表格验证误合并/误删；ACL 测试使用模拟 SDK |
-| [document_integration.py](../tests/document_integration.py) | 六种 Office 格式、12 页 PDF、页序和转换失败 | 真实 LibreOffice/Poppler，Mock 模型 |
+| [pdfium_integration.py](../tests/pdfium_integration.py) | RGB、旋转、加密、进程复用、超时、取消、崩溃恢复与轮换 | 真实 PDFium，Mock 模型 |
+| [document_integration.py](../tests/document_integration.py) | 六种 Office 格式、12 页 PDF、页序和转换失败 | 真实 LibreOffice/PDFium，Mock 模型 |
 | [input_formats_integration.py](../tests/input_formats_integration.py) | RTF、ODF、HTML、CSV、TIFF、EPUB/OFD、限制与混合批次 | `--external` 要求真实 Calibre/OFD；Mock 模型 |
 | [onnx_integration.py](../tests/onnx_integration.py) | ONNX Runtime、额外并发句柄、动态 batch、固定 batch 尾批填充、CTC 与形状拒绝 | 实际执行生成的小图，不评估 OCR 精度 |
 | [batch_integration.py](../tests/batch_integration.py) | 页调度、优先级、并发约束和任务隔离 | 模拟后端 |

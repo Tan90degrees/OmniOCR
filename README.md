@@ -40,12 +40,12 @@ flowchart TD
 |---|---|---|
 | 扫描/拍摄图片 | `.png .jpg .jpeg .bmp .ppm .pgm .tga` | 内置图像解码 |
 | 多页 TIFF | `.tif .tiff` | libtiff |
-| PDF / 扫描 PDF | `.pdf` | Poppler |
-| Word / PowerPoint / Excel | `.doc .docx .ppt .pptx .xls .xlsx` | LibreOffice + Poppler |
-| RTF / OpenDocument | `.rtf .odt .ods .odp` | LibreOffice + Poppler |
-| 静态网页 / CSV | `.html .htm .csv` | LibreOffice + Poppler |
-| EPUB | `.epub` | Calibre + Poppler |
-| OFD | `.ofd` | Java + OFDRW 转换器 + Poppler |
+| PDF / 扫描 PDF | `.pdf` | PDFium |
+| Word / PowerPoint / Excel | `.doc .docx .ppt .pptx .xls .xlsx` | LibreOffice + PDFium |
+| RTF / OpenDocument | `.rtf .odt .ods .odp` | LibreOffice + PDFium |
+| 静态网页 / CSV | `.html .htm .csv` | LibreOffice + PDFium |
+| EPUB | `.epub` | Calibre + PDFium |
+| OFD | `.ofd` | Java + OFDRW 转换器 + PDFium |
 
 提取基于**渲染后的页面 OCR**：Office 沿用打印分页，CSV 按字面文本渲染，HTML 不执行浏览器 JavaScript。依赖安装、编码、分页和格式限制见 [输入格式说明](docs/input-formats.md)。`--list-formats` 列出支持的后缀，不检查转换器是否已安装。
 

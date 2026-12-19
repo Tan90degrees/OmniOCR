@@ -26,7 +26,7 @@ jobs:
       - name: Install build and document dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ file libcurl4-openssl-dev libtiff-dev nlohmann-json3-dev poppler-utils libreoffice fonts-noto-core libmicrohttpd-dev python3-reportlab python3-pil
+          sudo apt-get install -y cmake g++ file libcurl4-openssl-dev libtiff-dev nlohmann-json3-dev libreoffice fonts-noto-core libmicrohttpd-dev python3-reportlab python3-pil
       - name: Build native executable (${{ matrix.arch }})
         run: |
           test "$(uname -m)" = "${{ matrix.machine }}"
@@ -44,6 +44,7 @@ jobs:
           (cd "$RUNNER_TEMP/$name" && ./verify.sh)
           export PACKAGE_DIR="$RUNNER_TEMP/$name"
           echo "PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
+          python3 tests/pdfium_integration.py "$RUNNER_TEMP/$name/run.sh" "$RUNNER_TEMP/$name/server.sh"
           python3 tests/server_integration.py "$RUNNER_TEMP/$name/server.sh"
           python3 tests/v3_http_integration.py "$RUNNER_TEMP/$name/run.sh"
           python3 tests/external_plugin_integration.py "$RUNNER_TEMP/$name/run.sh" "$RUNNER_TEMP/$name/server.sh"
