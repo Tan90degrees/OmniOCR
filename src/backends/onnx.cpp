@@ -10,9 +10,11 @@ class OnnxEngine final : public TensorEngine {
     Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "omniocr"};
     Ort::SessionOptions options_;
     std::unique_ptr<Ort::Session> session_;
+    bool v4_;
     size_t fixed_batch_ = 0;
 public:
     explicit OnnxEngine(const Json& c) {
+        v4_ = c.at("decoder").at("type") == "pp_doclayout_v4";
         const bool batching = c.value("batch_size", 1) > 1;
         int threads = c.value("intra_op_threads", 1);
         if (threads < 1) throw std::runtime_error("invalid ONNX intra_op_threads");
@@ -64,10 +66,16 @@ public:
         std::vector<Tensor> out;
         for (size_t i = 0; i < results.size(); ++i) {
             const auto info = results[i].GetTensorTypeAndShapeInfo();
-            // Non-float auxiliary outputs (e.g. bbox_num) retain their slot, but cannot be decoded.
+            // V4 uses integer counts and query IDs. Preserve output positions for other codecs.
             Tensor t; t.name = output_names[i]; t.shape = info.GetShape();
             if (info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
                 const float* ptr = results[i].GetTensorData<float>();
+                t.data.assign(ptr, ptr + info.GetElementCount());
+            } else if (v4_ && info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+                const auto* ptr = results[i].GetTensorData<int32_t>();
+                t.data.assign(ptr, ptr + info.GetElementCount());
+            } else if (v4_ && info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
+                const auto* ptr = results[i].GetTensorData<int64_t>();
                 t.data.assign(ptr, ptr + info.GetElementCount());
             }
             out.push_back(std::move(t));

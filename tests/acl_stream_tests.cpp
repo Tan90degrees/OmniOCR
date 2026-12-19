@@ -33,6 +33,7 @@ std::atomic<uint32_t> next_model{1};
 std::mutex overlap_mutex;
 std::condition_variable overlap_ready;
 int overlap_arrivals = 0;
+int output_type = ACL_FLOAT;
 bool await_overlap = false;
 thread_local FakeContext* current = nullptr;
 void require(bool condition, const char* message) {
@@ -40,6 +41,13 @@ void require(bool condition, const char* message) {
 }
 void execute(const aclmdlDataset* in, aclmdlDataset* out) {
     auto* input = static_cast<float*>(in->buffers[0]->ptr);
+    if (output_type != ACL_FLOAT) {
+        for (int i = 0; i < 2; ++i) {
+            if (output_type == ACL_INT64) static_cast<int64_t*>(out->buffers[0]->ptr)[i] = int64_t(input[i]);
+            else static_cast<int32_t*>(out->buffers[0]->ptr)[i] = int32_t(input[i]);
+        }
+        return;
+    }
     auto* output = static_cast<float*>(out->buffers[0]->ptr);
     require(in->buffers[0]->size == out->buffers[0]->size, "model buffer size mismatch");
     for (size_t i = 0; i < in->buffers[0]->size / sizeof(float); ++i) output[i] = input[i] * 2;
@@ -130,7 +138,7 @@ aclError aclmdlGetDesc(aclmdlDesc* p, uint32_t id) { p->id = id; return ACL_SUCC
 size_t aclmdlGetNumInputs(const aclmdlDesc*) { return 1; }
 size_t aclmdlGetNumOutputs(const aclmdlDesc*) { return 1; }
 int aclmdlGetInputDataType(const aclmdlDesc*, size_t) { return ACL_FLOAT; }
-int aclmdlGetOutputDataType(const aclmdlDesc*, size_t) { return ACL_FLOAT; }
+int aclmdlGetOutputDataType(const aclmdlDesc*, size_t) { return fake::output_type; }
 aclError aclmdlGetInputDims(const aclmdlDesc* desc, size_t, aclmdlIODims* d) {
     *d = {2, {int64_t(fake::batch_sizes.at(desc->id)), 2}}; return ACL_SUCCESS;
 }
@@ -141,7 +149,7 @@ size_t aclmdlGetInputSizeByIndex(const aclmdlDesc* desc, size_t) {
     return 2 * sizeof(float) * fake::batch_sizes.at(desc->id);
 }
 size_t aclmdlGetOutputSizeByIndex(const aclmdlDesc* desc, size_t) {
-    return 2 * sizeof(float) * fake::batch_sizes.at(desc->id);
+    return 2 * (fake::output_type == ACL_INT64 ? sizeof(int64_t) : sizeof(int32_t)) * fake::batch_sizes.at(desc->id);
 }
 const char* aclmdlGetInputNameByIndex(const aclmdlDesc*, size_t) { return "input"; }
 const char* aclmdlGetOutputNameByIndex(const aclmdlDesc*, size_t) { return "output"; }
@@ -229,6 +237,15 @@ int main() {
                           "default ACL mode must use asynchronous copies");
         }
         fake::require(fake::streams == 0 && fake::pinned.empty(), "default ACL stream leaked");
+        cfg["decoder"]["type"] = "pp_doclayout_v4";
+        for (bool async : {false, true}) for (int type : {ACL_INT32, ACL_INT64}) {
+            fake::output_type = type;
+            cfg["acl_async_stream"] = async;
+            auto engine = make_acl_engine(cfg, 0);
+            fake::require(engine->run(make_input(298))[0].data == std::vector<float>({298, 299}),
+                          "incorrect V4 integer output");
+        }
+        fake::require(fake::streams == 0 && fake::pinned.empty(), "V4 stream leaked");
         std::cout << "PASS: ACL stream ordering, pinned buffers, parallel instances and cleanup\n";
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';

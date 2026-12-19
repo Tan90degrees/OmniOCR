@@ -30,12 +30,60 @@ def batch_graph(path, batch):
     onnx.save(model, path)
 
 
+def check_v4(binary, root):
+    # A single real page plus a padded tail, with unequal per-page row counts.
+    config = json.loads((Path(__file__).resolve().parents[1] /
+                         'configs/doclayout-v4-paddle-vl.v2.json').read_text())
+    cfg = config['executors']['layout']
+    cfg.update(path='v4.onnx', batch_size=2, max_batch_wait_ms=1)
+    config['executors']['ocr'] = {'backend': 'mock', 'response': {'text': 'ok'}}
+    config['pipeline']['routes']['table'] = {'model': 'vl'}
+    f = TensorProto.FLOAT
+    inputs = [helper.make_tensor_value_info(name, f, shape) for name, shape in
+              [('image', [2, 3, 800, 800]), ('im_shape', [2, 2]), ('scale_factor', [2, 2])]]
+    # The first and third detections use the same quad and query, with different classes.
+    rows = [22,.95, 1,1, 9,1, 8,4, 1,4,
+            21,.91, 1,5, 19,5, 19,9, 1,9,
+            0,.7, 1,1, 9,1, 8,4, 1,4,
+            6,.99, 1,1, 9,1, 8,4, 1,4]
+    tensors = [('det', f, [4,10], rows), ('count', TensorProto.INT32, [2], [3,1]),
+               ('query', TensorProto.INT64, [2,3], [2,0,2, 1,0,0]),
+               ('rel', f, [2,3,3], [0]*18),
+               ('next', f, [2,3,3], [0,0,4, 0,0,0, 1,0,0] + [0]*9)]
+    def execute(name, success=True):
+        nodes = [helper.make_node('Constant', [], [key], value=helper.make_tensor(key, t, shape, data))
+                 for key, t, shape, data in tensors]
+        outputs = [helper.make_tensor_value_info(key, t, shape) for key, t, shape, _ in tensors]
+        model = helper.make_model(helper.make_graph(nodes, 'v4', inputs, outputs),
+                                  opset_imports=[helper.make_opsetid('', 13)], ir_version=8)
+        onnx.checker.check_model(model)
+        onnx.save(model, root/'v4.onnx')
+        (root/'v4.json').write_text(json.dumps(config))
+        run = subprocess.run([binary, '--config', str(root/'v4.json'), '--input', str(root/'image.ppm'),
+                              '--output', str(root/name)], capture_output=True, timeout=30)
+        if not success:
+            assert run.returncode and b'query index' in run.stderr, run
+            return
+        assert run.returncode == 0, run.stderr
+        return json.loads((root/name/'result.json').read_text())['pages'][0]['blocks']
+
+    blocks = execute('v4')
+    assert [(b['type'], b['reading_order']) for b in blocks] == [('table', 0), ('text', 1)]
+    assert blocks[1]['bbox'] == [1,1,9,4] and blocks[1]['polygon'][2] == [8,4]
+    assert all(b['text'] == 'ok' for b in blocks)
+    cfg['decoder']['layout_nms'] = False
+    assert len(execute('duplicates')) == 3
+    tensors[2][3][0] = 3
+    execute('bad-query', False)
+
+
 def run(binary):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         graph(root / 'layout.onnx', [1, 6], [0, .95, 0, 0, 20, 10])
         graph(root / 'rec.onnx', [1, 4, 3], [0,1,0, 0,1,0, 1,0,0, 0,0,1])
         (root / 'image.ppm').write_bytes(b'P6\n20 10\n255\n' + b'\xff' * 600)
+        check_v4(binary, root)
         def local(path, decoder, instances=1):
             return {'backend': 'onnx', 'path': path, 'instances': instances,
                     'preprocess': {'width': 2, 'height': 2},

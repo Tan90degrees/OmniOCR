@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "execution": {"box_workers": 32, "on_error": "record"},
+  "executors": {
+    "layout": {
+      "backend": "onnx", "path": "PP-DocLayoutV4/inference.onnx",
+      "instances": 1, "intra_op_threads": 4,
+      "preprocess": {"width": 800, "height": 800, "color": "rgb", "scale": 0.00392156862745098},
+      "inputs": [
+        {"name": "im_shape", "source": "constant", "shape": [1, 2], "data": [800, 800]},
+        {"name": "image", "source": "image"},
+        {"name": "scale_factor", "source": "scale_factor"}
+      ],
+      "decoder": {"type": "pp_doclayout_v4", "score_threshold": 0.5, "layout_nms": true}
+    },
+    "ocr": {
+      "backend": "openai_chat", "endpoint": "http://127.0.0.1:18079/v1/chat/completions",
+      "served_model": "PaddleOCR", "instances": 1, "max_concurrent_requests": 128,
+      "parameters": {"temperature": 0, "max_tokens": 4096},
+      "acquire_timeout_ms": 600000,
+      "input_resize": {"factor": 28, "min_pixels": 101920, "max_pixels": 1003520}
+    }
+  },
+  "models": {
+    "v4": {"adapter": "paddle.doclayout_v4", "executor": "layout"},
+    "vl": {"adapter": "text", "executor": "ocr", "prompt": "\nText Recognition:"}
+  },
+  "pipeline": {
+    "layout": {"model": "v4", "coordinates": "pixel"},
+    "routes": {
+      "image": {"action": "save_crop"},
+      "table": {"model": "vl", "task": "table_recognition", "prompt": "\nTable Recognition:"},
+      "display_formula": {"model": "vl", "prompt": "\nFormula Recognition:"},
+      "inline_formula": {"model": "vl", "prompt": "\nFormula Recognition:"},
+      "*": {"model": "vl", "cropper": "polygon_mask_crop", "crop_fallback": "bbox_crop"}
+    }
+  },
+  "output": {"schema_version": 2}
+}

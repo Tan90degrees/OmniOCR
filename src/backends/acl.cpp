@@ -59,6 +59,7 @@ class AclEngine final : public TensorEngine {
     uint32_t model_id_ = 0;
     bool loaded_ = false;
     aclmdlDesc* desc_ = nullptr;
+    bool v4_ = false;
     std::unique_ptr<Dataset> inputs_, outputs_;
     aclrtStream stream_ = nullptr;
     std::vector<std::unique_ptr<HostBuffer>> host_inputs_, host_outputs_;
@@ -78,6 +79,7 @@ class AclEngine final : public TensorEngine {
     }
 public:
     AclEngine(const Json& c, size_t index) {
+        v4_ = c.contains("decoder") && c.at("decoder").value("type", "") == "pp_doclayout_v4";
         async_stream_ = c.value("acl_async_stream", true);
         const bool batching = c.value("batch_size", 1) > 1;
         const auto devices = c.value("device_ids", std::vector<int>{0});
@@ -120,7 +122,8 @@ public:
             for (size_t i = 0; i < aclmdlGetNumOutputs(desc_); ++i) {
                 const auto bytes = aclmdlGetOutputSizeByIndex(desc_, i);
                 outputs_->append(bytes);
-                if (async_stream_ && aclmdlGetOutputDataType(desc_, i) == ACL_FLOAT)
+                const auto dtype = aclmdlGetOutputDataType(desc_, i);
+                if (async_stream_ && (dtype == ACL_FLOAT || (v4_ && (dtype == ACL_INT32 || dtype == ACL_INT64))))
                     host_outputs_.push_back(std::make_unique<HostBuffer>(bytes));
                 else host_outputs_.push_back(nullptr);
             }
@@ -192,11 +195,27 @@ public:
                     throw std::runtime_error("unsupported ACL output shape");
                 t.shape.push_back(dims.dims[j]); count *= size_t(dims.dims[j]);
             }
-            if (aclmdlGetOutputDataType(desc_, i) == ACL_FLOAT) {
-                t.data.resize(count);
-                if (async_stream_) std::memcpy(t.data.data(), host_outputs_[i]->ptr, count * sizeof(float));
-                else check(aclrtMemcpy(t.data.data(), count * sizeof(float), outputs_->buffers[i]->ptr,
-                                      count * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy D2H");
+            const auto dtype = aclmdlGetOutputDataType(desc_, i);
+            if (dtype == ACL_FLOAT || (v4_ && (dtype == ACL_INT32 || dtype == ACL_INT64))) {
+                auto copy = [&](auto& values) {
+                    const size_t width = sizeof(values[0]);
+                    if (count > outputs_->buffers[i]->bytes / width)
+                        throw std::runtime_error("ACL output buffer too small");
+                    values.resize(count);
+                    if (async_stream_) std::memcpy(values.data(), host_outputs_[i]->ptr, count * width);
+                    else check(aclrtMemcpy(values.data(), count * width, outputs_->buffers[i]->ptr,
+                                          count * width, ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy D2H");
+                };
+                if (dtype == ACL_FLOAT) copy(t.data);
+                else if (dtype == ACL_INT32) {
+                    std::vector<int32_t> ids;
+                    copy(ids);
+                    t.data.assign(ids.begin(), ids.end());
+                } else {
+                    std::vector<int64_t> ids;
+                    copy(ids);
+                    t.data.assign(ids.begin(), ids.end());
+                }
             }
             result.push_back(std::move(t));
         }
