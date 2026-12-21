@@ -1,6 +1,7 @@
 #include "http_client.hpp"
 #include <curl/curl.h>
 #include <cstdlib>
+#include <set>
 #include <limits>
 #include <stdexcept>
 
@@ -33,8 +34,21 @@ Json HttpClient::post(const Json& payload) {
 Json HttpClient::post_multipart(const std::vector<uint8_t>& png, const std::string& image_field, const Json& fields) {
     return request(nullptr, &png, image_field, fields);
 }
+Json HttpClient::post_envelope(const Json& envelope) {
+    if (!envelope.is_object() || envelope.contains("json") == envelope.contains("body"))
+        throw std::runtime_error("HTTP plugin must return exactly one of json or body");
+    for (const auto& [key, value] : envelope.items())
+        if (key != "json" && key != "body" && key != "headers" && key != "content_type" && key != "decode_response")
+            throw std::runtime_error("unsupported HTTP plugin envelope field");
+    if (envelope.contains("json")) {
+        const auto body = envelope.at("json").dump();
+        return request(&body, nullptr, {}, Json{}, &envelope);
+    }
+    const auto& body = envelope.at("body").get_ref<const std::string&>();
+    return request(&body, nullptr, {}, Json{}, &envelope);
+}
 Json HttpClient::request(const std::string* body, const std::vector<uint8_t>* png,
-                         const std::string& image_field, const Json& fields) {
+                         const std::string& image_field, const Json& fields, const Json* envelope) {
     throw_if_cancelled();
     const auto& settings = impl_->settings;
     const auto& curl = impl_->curl;
@@ -55,8 +69,37 @@ Json HttpClient::request(const std::string* body, const std::vector<uint8_t>* pn
         headers.release();
         headers.reset(next);
     };
-    if (body) add_header("Content-Type: application/json");
-    auto key_env = settings.value("api_key_env", std::string{});
+    const auto key_env = settings.value("api_key_env", std::string{});
+    if (envelope) {
+        auto check_value = [](const std::string& text) {
+            if (text.empty() || text.size() > 8192) throw std::runtime_error("invalid HTTP plugin header value");
+            for (unsigned char c : text)
+                if (c < 32 || c == 127) throw std::runtime_error("invalid HTTP plugin header value");
+        };
+        auto type = envelope->value("content_type", envelope->contains("json") ? "application/json" : "text/plain");
+        check_value(type);
+        add_header(("Content-Type: " + type).c_str());
+        if (envelope->contains("headers")) {
+            const auto& custom = envelope->at("headers");
+            if (!custom.is_object() || custom.size() > 64)
+                throw std::runtime_error("invalid HTTP plugin headers");
+            std::set<std::string> reserved{"host", "content-length", "content-type", "transfer-encoding",
+                "connection", "expect", "te", "trailer", "upgrade", "proxy-authorization", "proxy-connection"};
+            if (!key_env.empty()) reserved.insert("authorization");
+            for (const auto& [name, value] : custom.items()) {
+                if (name.empty() || name.size() > 128 ||
+                    name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_|~") != std::string::npos)
+                    throw std::runtime_error("invalid HTTP plugin header name");
+                auto lower = name;
+                for (auto& c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (!reserved.insert(lower).second)
+                    throw std::runtime_error("reserved or duplicate HTTP plugin header");
+                const auto& text = value.get_ref<const std::string&>();
+                check_value(text);
+                add_header((name + ": " + text).c_str());
+            }
+        }
+    } else if (body) add_header("Content-Type: application/json");
     if (!key_env.empty()) {
         auto* key = std::getenv(key_env.c_str());
         if (!key || !*key) { throw std::runtime_error("missing API key environment variable: " + key_env); }

@@ -25,10 +25,12 @@ public:
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
     Json post(const Json& payload);
+    Json post_envelope(const Json& envelope);
     Json post_multipart(const std::vector<uint8_t>& png, const std::string& image_field, const Json& fields);
 private:
     Json request(const std::string* body, const std::vector<uint8_t>* png,
-                 const std::string& image_field, const Json& fields);
+                 const std::string& image_field, const Json& fields,
+                 const Json* envelope = nullptr);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -66,7 +66,7 @@ Paddle 环境必须安装经验证的匹配版本并固定权重 revision、预�
 
 这段 JSON 只展示相关字段，还需填入有效的 `layout`、`routes` 等配置。可参照 `tests/external_plugin_integration.py` 在**仓库之外**编译 `tests/plugins/sample_backend.c`，生成独立 `.so`，无需重新构建 OmniOCR 主程序即可通过单文件 CLI、batch、REST 使用外部 OCR 结果。
 
-导出 `omniocr_plugin_entry_v1`，返回 `omniocr_plugin_api_v1` 函数表。支持 `kind: backend/layout/recognition`；`create/execute/release/destroy` 采用 opaque handle、显式 buffer 长度与状态码。**插件侧分配的所有输出/错误 buffer 必须由插件侧 release，错误不得跨 C ABI 抛出 C++ 异常**。调用方在模型实例和请求全部结束后释放句柄；插件共享库在进程退出时卸载，暂不支持热替换。layout 外部插件返回 Paddle 风格的统一 `boxes` JSON；recognition 返回 `text/raw_text`；backend 收到图像 data URL + prompt 的 JSON 请求并返回 JSON。32 MiB 的响应上限不是通用大张量传输协议。
+导出 `omniocr_plugin_entry_v1`，返回 `omniocr_plugin_api_v1` 函数表。支持 `kind: backend/layout/recognition/http_request`；`create/execute/release/destroy` 采用 opaque handle、显式 buffer 长度与状态码。**插件侧分配的所有输出/错误 buffer 必须由插件侧 release，错误不得跨 C ABI 抛出 C++ 异常**。调用方在模型实例和请求全部结束后释放句柄；插件共享库在进程退出时卸载，暂不支持热替换。layout 外部插件返回 Paddle 风格的统一 `boxes` JSON；recognition 返回 `text/raw_text`；backend 收到图像 data URL + prompt 的 JSON 请求并返回 JSON。32 MiB 的响应上限不是通用大张量传输协议。
 
 **安全边界：加载 .so 等于执行该库代码**；只从管理员信任的部署配置加载，并核验文件来源与签名，不能交给不可信 REST 调用方。当前 ABI 提供的是 JSON/图像级插件扩展：大规模 host/device Typed Tensor 零拷贝 ABI、独立外部服务 RPC 规范、动态 tensor dtype/shape、多阶段任务 DAG 尚未交付。内置 ONNX 接受动态或固定批维 float32，ACL 仅接受静态批维 float32；V3 ONNX/OM 仍须在权重导出、输出解码和目标 Ascend 芯片实际验收后另行实现。
 
@@ -75,3 +75,46 @@ Paddle 环境必须安装经验证的匹配版本并固定权重 revision、预�
 ## 验收与当前范围
 
 CI 应分别证明：旧 v1 配置/输出不退化、V3 的 null/缺失 order 与原始索引、轮廓和裁剪一致、explicit transform、无效/退化 polygon 被拒绝、JSON v2 不丢信息、外部 C ABI 在 CLI/batch/REST 都可用。本地测试并不替代真实 V3 权重、MinerU、动态 OM、310P3/910B 的兼容性与长稳测试；历史 ACL 退出 SIGSEGV 见 [Issue #2](https://github.com/Tan90degrees/OmniOCR/issues/2)，用户最新测试未再复现。
+
+## 自定义 HTTP 请求
+
+| 接口 | 接入方式 |
+|---|---|
+| OpenAI Chat Completions、通用 JSON、表单上传 | 直接用 `openai_chat`（v1 用 `vllm`）、`http_json`、`http_multipart` |
+| 只需提取不同返回字段 | 配置 `response_path` 或识别适配器 |
+| 私有 POST 请求头、JSON 嵌套、文本协议或批量封装 | `http_json` + `request_plugin`，保留框架 HTTP 客户端 |
+| gRPC、二进制协议、提交后轮询、多次网络交互 | 已有 `backend` 插件，插件自行实现传输和超时 |
+
+[示例源码](../examples/http-plugin/vendor.cpp)与[整页配置](../examples/http-plugin/config.json)可独立于主程序构建。
+在仓库根目录执行（需 nlohmann-json3-dev；也可用 -I 指定依赖头文件）：
+
+```bash
+c++ -std=c++17 -O2 -shared -fPIC -Iinclude examples/http-plugin/vendor.cpp -o examples/http-plugin/vendor.so
+build/omniocr --config examples/http-plugin/config.json --validate
+```
+
+将示例的 endpoint 改为目标服务，按实际协议修改 transform 并重新编译插件，重启加载。
+示例向服务发送 `X-Tenant` 和 `{"instances":[{"png":"...","instruction":"...","size":[W,H]}]}`，
+接收 `{"predictions":[{"markdown":"..."}]}`。无需真实服务即可运行
+`python3 tests/http_plugin_integration.py build/omniocr build/omniocr-server` 验证。
+配置 v1 在模型上、v2 在执行器上配置 `request_plugin`，值匹配顶层 plugins 的 id。可供布局、整页或 BOX 模型使用。
+
+**调用约定**：动态库声明 kind 为 `http_request`。每个 HTTP 槽位独立 create，传入执行器配置
+（含 plugin_options）及槽位序号；同一实例串行，不同实例可并行。不要在回调中阻塞或发网络请求。
+请求与响应均使用 UTF-8 JSON 作为 ABI 消息。
+
+1. 单条 execute 接收 `{"phase":"request","image":"data:image/png;base64,...","width":W,"height":H,"prompt":"..."}`。
+   原生批量需配置 batch_endpoint 和 batch_size，ABI v2 execute_batch 接收
+   `{"phase":"request","requests":[{image,width,height,prompt},...]}`，包括不足一批的尾批。
+2. 返回 `{"json":{...},"headers":{"X-Tenant":"demo"},"decode_response":true}`；
+   也可用 `"body":"..."` 发送原始文本，二者必须且只能提供一个。可选 content_type，默认分别为
+   application/json 或 text/plain。headers 可省略，不可覆盖 Host、长度、传输控制头或 api_key_env 设置的 Authorization。
+   HTTP 目标由部署配置提供，非 2xx、连接失败、超时、取消和响应长度限制由宿主处理。
+3. decode_response 默认为 false，直接将 HTTP 响应交给原有解析流程。为 true 时，同一入口再次收到
+   `{"phase":"response","response":...}`，其中 response 为 JSON 值，或 response_format=text 时的字符串。
+   返回供下游使用的 JSON（如 `{"text":"..."}` 或 `{"boxes":[...]}`）；批量返回同序等长的 `{"results":[...]}`。
+   转换后仍可使用 response_path 和原有适配器。
+
+每次插件输出上限 32 MiB（整批合计，包含 Base64 和 JSON），错误信息上限 4096 字节。
+启用内存预算时为该执行器每次请求额外估算 64 MiB；插件内部额外开销可用 memory_workspace_bytes 校准。
+HTTP 取消和超时不强制中断运行中的本地回调。只加载可信动态库，错误信息勿包含鉴权值或原始图像。

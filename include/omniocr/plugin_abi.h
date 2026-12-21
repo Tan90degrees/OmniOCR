@@ -13,7 +13,7 @@ typedef struct omniocr_plugin_api_v1 {
     uint32_t abi_version;
     uint32_t struct_size;
     const char* plugin_id; /* stable, nonempty identifier */
-    const char* kind;      /* backend, layout, recognition */
+    const char* kind;      /* backend, layout, recognition, http_request */
     /* Returns an opaque instance. NULL indicates initialization failure. */
     void* (*create)(const char* json, size_t length, size_t instance_index);
     /* Plugin owns output/error buffers until host calls release. Return 0 on
@@ -30,7 +30,9 @@ typedef const omniocr_plugin_api_v1* (*omniocr_plugin_entry_v1_fn)(void);
  * for existing plugins; v2 plugins export omniocr_plugin_entry_v2 instead. */
 typedef struct omniocr_plugin_api_v2 {
     omniocr_plugin_api_v1 base;
-    /* request: {"requests":[{image,width,height,prompt},...]};
+    /* For http_request, execute_batch uses the same phase envelope as
+     * execute, with a requests array or batch response (docs/plugins.md).
+     * For backend, request: {"requests":[{image,width,height,prompt},...]};
      * success response: {"results":[JSON value per request in order]}.
      * Buffers use base.release and the same error contract as base.execute. */
     int (*execute_batch)(void* instance, const char* request, size_t request_length,

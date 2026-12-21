@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "plugins": [{"id": "vendor.ocr", "library": "./vendor.so"}],
+  "executors": {
+    "service": {
+      "backend": "http_json",
+      "endpoint": "http://127.0.0.1:8001/recognize",
+      "request_plugin": "vendor.ocr",
+      "plugin_options": {"tenant": "demo"},
+      "max_concurrent_requests": 4
+    }
+  },
+  "models": {
+    "ocr": {"executor": "service", "adapter": "page.markdown", "prompt": "Read the page."}
+  },
+  "pipeline": {"mode": "single_stage", "page": {"model": "ocr"}}
+}

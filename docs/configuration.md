@@ -249,7 +249,9 @@ MinerU 的版面需要保留特殊 token，示例设置 `skip_special_tokens=fal
 
 ## Paddle HTTP 桥接协议
 
-`backend: http_json` 发出以下自定义协议；它不是声称所有 Paddle 部署原生使用此端点：
+私有 HTTP POST 协议可以给 `http_json` 执行器配置 `request_plugin` 和 `plugin_options`，见[自定义 HTTP 请求](plugins.md#自定义-http-请求)。配置 v1 在 `models` 中添加，v2 在 `executors` 中添加。
+
+未配置插件的 `backend: http_json` 发出以下自定义协议；它不是声称所有 Paddle 部署原生使用此端点：
 
 ```json
 {"image":"data:image/png;base64,...","width":1000,"height":1400,"prompt":""}

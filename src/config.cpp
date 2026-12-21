@@ -1,6 +1,7 @@
 #include "omniocr/core.hpp"
 #include "admission_aimd.hpp"
 #include "model_stage.hpp"
+#include "http_plugin.hpp"
 #include "omniocr/plugins.hpp"
 #include <algorithm>
 #include <fstream>
@@ -240,6 +241,14 @@ void validate_config(const Json& c) {
                 require(s.value("max_wait_ms", 2) < m.value("acquire_timeout_ms", 60000),
                     "max_wait_ms must be less than acquire_timeout_ms");
             }
+        }
+        if (m.contains("request_plugin")) {
+            require(backend == "http_json", "request_plugin requires http_json");
+            const auto name = m.at("request_plugin").get<std::string>();
+            require(has_http_plugin(name, false), "unknown HTTP request plugin: " + name);
+            require(!needs_batch || has_http_plugin(name, true), "batch HTTP request plugin requires ABI v2");
+            require(!m.contains("plugin_options") || m.at("plugin_options").is_object(),
+                    "plugin_options must be an object");
         }
         if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") {
             const auto url = m.at("endpoint").get<std::string>();
