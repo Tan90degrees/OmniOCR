@@ -103,9 +103,10 @@ build/omniocr --config examples/http-plugin/config.json --validate
 （含 plugin_options）及槽位序号；同一实例串行，不同实例可并行。不要在回调中阻塞或发网络请求。
 请求与响应均使用 UTF-8 JSON 作为 ABI 消息。
 
-1. 单条 execute 接收 `{"phase":"request","image":"data:image/png;base64,...","width":W,"height":H,"prompt":"..."}`。
+1. 单条 execute 接收 `{"phase":"request","image":"data:image/png;base64,...","width":W,"height":H,"prompt":"...","score":0.95}`。
+   BOX 识别传入布局框的 score（含 0；检测器未提供时沿用 Box 默认值 1），整页和布局调用不带该字段。
    原生批量需配置 batch_endpoint 和 batch_size，ABI v2 execute_batch 接收
-   `{"phase":"request","requests":[{image,width,height,prompt},...]}`，包括不足一批的尾批。
+   `{"phase":"request","requests":[{image,width,height,prompt,score},...]}`，包括不足一批的尾批。
 2. 返回 `{"json":{...},"headers":{"X-Tenant":"demo"},"decode_response":true}`；
    也可用 `"body":"..."` 发送原始文本，二者必须且只能提供一个。可选 content_type，默认分别为
    application/json 或 text/plain。headers 可省略，不可覆盖 Host、长度、传输控制头或 api_key_env 设置的 Authorization。
@@ -113,6 +114,8 @@ build/omniocr --config examples/http-plugin/config.json --validate
 3. decode_response 默认为 false，直接将 HTTP 响应交给原有解析流程。为 true 时，同一入口再次收到
    `{"phase":"response","response":...}`，其中 response 为 JSON 值，或 response_format=text 时的字符串。
    返回供下游使用的 JSON（如 `{"text":"..."}` 或 `{"boxes":[...]}`）；批量返回同序等长的 `{"results":[...]}`。
+   宿主从解包后的 JSON 读取 usage.total_tokens 和 usage.completion_tokens，批量优先读取顶层 usage，
+   否则汇总 results 各项。请保留 finish_reason（或 choices[0].finish_reason），值为 length 时按截断失败处理。
    转换后仍可使用 response_path 和原有适配器。
 
 每次插件输出上限 32 MiB（整批合计，包含 Base64 和 JSON），错误信息上限 4096 字节。

@@ -19,7 +19,7 @@ namespace omniocr {
 std::vector<Json> Model::infer_batch(const std::vector<BatchInput>& inputs) {
     if (inputs.size() != 1 || !inputs[0].image)
         throw std::runtime_error("model does not support native batch inference");
-    return {infer(*inputs[0].image, inputs[0].prompt)};
+    return {infer_scored(*inputs[0].image, inputs[0].prompt, inputs[0].score)};
 }
 struct ModelRegistry::Impl {
     struct Pool {
@@ -588,7 +588,7 @@ struct ModelRegistry::Impl {
                     inputs.reserve(batch.size());
                     for (const auto& request : batch) inputs.push_back(request->input);
                     responses = profile.batch_size == 1
-                        ? std::vector<Json>{models[index]->infer(*inputs[0].image, inputs[0].prompt)}
+                        ? std::vector<Json>{models[index]->infer_scored(*inputs[0].image, inputs[0].prompt, inputs[0].score)}
                         : models[index]->infer_batch(inputs);
                     if (responses.size() != batch.size())
                         throw std::runtime_error("batch model returned an incorrect number of results");
@@ -616,7 +616,7 @@ struct ModelRegistry::Impl {
                     else batch[i]->answer.set_value(std::move(responses[i]));
             }
         }
-        Json infer(const Image& image, const std::string& prompt, std::array<int, 2>* actual_size) {
+        Json infer(const Image& image, const std::string& prompt, std::array<int, 2>* actual_size, std::optional<double> score) {
             throw_if_cancelled();
             std::optional<Image> resized;
             const Image* input=&image;
@@ -628,7 +628,7 @@ struct ModelRegistry::Impl {
             if (actual_size) *actual_size = size;
             if (batching) {
                 auto request = std::make_shared<Request>();
-                request->input = {input, prompt};
+                request->input = {input, prompt, score};
                 request->queued_at = std::chrono::steady_clock::now();
                 auto result = request->answer.get_future();
                 std::unique_lock<std::mutex> lock(mutex);
@@ -768,7 +768,7 @@ struct ModelRegistry::Impl {
             if (!adaptive) {
                 try {
                     throw_if_cancelled();
-                    auto response = models[index]->infer(*input, prompt);
+                    auto response = models[index]->infer_scored(*input, prompt, score);
                     throw_if_cancelled();
                     lease.work = normalized_work(*input, prompt);
                     const auto output = models[index]->last_completion_tokens();
@@ -799,7 +799,7 @@ struct ModelRegistry::Impl {
             } feedback{*this, tokens, work, index, epoch, failed, overloaded, start};
             try {
                 throw_if_cancelled();
-                auto response = models[index]->infer(*input, prompt);
+                auto response = models[index]->infer_scored(*input, prompt, score);
                 throw_if_cancelled();
                 observation.success = true;
                 return response;
@@ -1039,10 +1039,10 @@ uint64_t ModelRegistry::estimated_workspace_bytes(const std::string& id, const I
     return add(add(bytes, 64 * 1024), pool.fixed_workspace);
 }
 Json ModelRegistry::infer(const std::string& id, const Image& image, const std::string& prompt,
-                          std::array<int, 2>* actual_size) {
+                          std::array<int, 2>* actual_size, std::optional<double> score) {
     auto it = impl_->pools.find(id);
     if (it == impl_->pools.end()) throw std::runtime_error("unknown model: " + id);
-    return it->second->infer(image, prompt, actual_size);
+    return it->second->infer(image, prompt, actual_size, score);
 }
 Json ModelRegistry::scheduler_metrics() {
     Json result = Json::object();

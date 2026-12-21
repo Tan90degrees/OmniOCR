@@ -21,6 +21,7 @@ Json transform(const std::string& tenant, const Json& input, bool batch) {
             const auto& data = item.at("image").get_ref<const std::string&>();
             items.push_back({{"png", data.substr(data.find(',') + 1)}, {"instruction", item.at("prompt")},
                              {"size", {item.at("width"), item.at("height")}}});
+            if (item.contains("score")) items.back()["detector_score"] = item.at("score");
         };
         if (batch) for (const auto& item : input.at("requests")) add(item);
         else add(input);
@@ -33,8 +34,12 @@ Json transform(const std::string& tenant, const Json& input, bool batch) {
     Json results = Json::array();
     for (const auto& prediction : predictions)
         results.push_back({{"text", prediction.at("markdown").get<std::string>()}});
-    if (!batch) return results.at(0);
-    return {{"results", std::move(results)}};
+    Json out;
+    if (batch) out["results"] = std::move(results);
+    else out = std::move(results.at(0));
+    for (auto key : {"usage", "finish_reason"})
+        if (input.at("response").contains(key)) out[key] = input.at("response").at(key);
+    return out;
 }
 
 template<bool Batch>

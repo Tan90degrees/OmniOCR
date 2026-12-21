@@ -11,7 +11,31 @@ class HttpModel final : public Model {
     std::unique_ptr<HttpClient> batch_client_;
     HttpPlugin plugin_;
 
+    static size_t tokens(const Json& usage, const char* key) {
+        auto it = usage.find(key);
+        if (it == usage.end() || !it->is_number_integer() || *it <= 0) return 0;
+        return it->get<size_t>();
+    }
+    void observe(const Json& response, bool count_usage = true) {
+        auto truncated = [](const Json& item) {
+            return item.contains("finish_reason") && item.at("finish_reason") == "length";
+        };
+        auto choices = response.find("choices");
+        if (truncated(response) || (choices != response.end() && choices->is_array() &&
+                                    !choices->empty() && truncated(choices->front())))
+            throw std::runtime_error("model output truncated; raise max_tokens");
+        if (!count_usage || !response.contains("usage")) return;
+        const auto& usage = response.at("usage");
+        last_tokens_ += tokens(usage, "total_tokens");
+        last_completion_tokens_ += tokens(usage, "completion_tokens");
+    }
     Json post(HttpClient& client, Json payload, bool batch = false) {
+        last_tokens_ = last_completion_tokens_ = 0;
+        auto response = send(client, std::move(payload), batch);
+        observe(response);
+        return response;
+    }
+    Json send(HttpClient& client, Json payload, bool batch) {
         if (!plugin_) return client.post(payload);
         throw_if_cancelled();
         payload["phase"] = "request";
@@ -47,26 +71,35 @@ public:
         Json requests = Json::array();
         for (const auto& input : inputs) {
             if (!input.image) throw std::runtime_error("null batch image");
-            requests.push_back({{"image", "data:image/png;base64," + base64(input.image->png())},
-                {"width", input.image->width}, {"height", input.image->height}, {"prompt", input.prompt}});
+            requests.push_back(request(*input.image, input.prompt, input.score));
         }
         auto response = post(*batch_client_, {{"requests", std::move(requests)}}, true);
         const auto& results = response.at("results");
         if (!results.is_array() || results.size() != inputs.size())
             throw std::runtime_error("HTTP batch response count mismatch");
+        // Prefer aggregate usage over per-item usage; never count both.
+        const bool aggregate = last_tokens_ != 0;
+        for (const auto& result : results) observe(result, !aggregate);
         return results.get<std::vector<Json>>();
     }
+    Json request(const Image& image, const std::string& prompt, std::optional<double> score) const {
+        Json item = {{"image", "data:image/png;base64," + base64(image.png())}, {"prompt", prompt},
+                     {"width", image.width}, {"height", image.height}};
+        if (plugin_ && score) item["score"] = *score;
+        return item;
+    }
     Json infer(const Image& image, const std::string& prompt) override {
-        last_tokens_ = 0;
-        last_completion_tokens_ = 0;
+        return infer_scored(image, prompt, std::nullopt);
+    }
+    Json infer_scored(const Image& image, const std::string& prompt, std::optional<double> score) override {
         if (config_.at("backend") == "http_multipart") {
             auto fields = config_.value("form_fields", Json::object());
             if (config_.contains("prompt_field")) fields[config_.at("prompt_field").get<std::string>()] = prompt;
             return client_.post_multipart(image.png(), config_.value("image_field", "file"), fields);
         }
-        const auto data = "data:image/png;base64," + base64(image.png());
         if (config_.at("backend") == "http_json")
-            return post(client_, {{"image", data}, {"prompt", prompt}, {"width", image.width}, {"height", image.height}});
+            return post(client_, request(image, prompt, score));
+        const auto data = "data:image/png;base64," + base64(image.png());
         Json messages = Json::array();
         if (config_.contains("system_prompt")) messages.push_back({{"role", "system"}, {"content", config_.at("system_prompt")}});
         messages.push_back({{"role", "user"}, {"content", Json::array({
@@ -77,22 +110,8 @@ public:
         payload["model"] = config_.at("model"); payload["messages"] = messages; payload["stream"] = false;
         if (!payload.contains("temperature")) payload["temperature"] = 0;
         if (!payload.contains("max_tokens")) payload["max_tokens"] = 4096;
-        auto response = client_.post(payload);
-        if (response.contains("usage") && response.at("usage").is_object()) {
-            const auto& usage = response.at("usage");
-            if (usage.contains("total_tokens") && usage.at("total_tokens").is_number_unsigned())
-                last_tokens_ = usage.at("total_tokens").get<size_t>();
-            else if (usage.contains("total_tokens") && usage.at("total_tokens").is_number_integer() &&
-                     usage.at("total_tokens").get<int64_t>() > 0)
-                last_tokens_ = size_t(usage.at("total_tokens").get<int64_t>());
-            if (usage.contains("completion_tokens") && usage.at("completion_tokens").is_number_unsigned())
-                last_completion_tokens_ = usage.at("completion_tokens").get<size_t>();
-            else if (usage.contains("completion_tokens") && usage.at("completion_tokens").is_number_integer() &&
-                     usage.at("completion_tokens").get<int64_t>() > 0)
-                last_completion_tokens_ = size_t(usage.at("completion_tokens").get<int64_t>());
-        }
+        auto response = post(client_, std::move(payload));
         const auto& choice = response.at("choices").at(0);
-        if (choice.value("finish_reason", std::string{}) == "length") throw std::runtime_error("vLLM output truncated; raise max_tokens");
         return {{"text", choice.at("message").at("content").get<std::string>()}};
     }
 };

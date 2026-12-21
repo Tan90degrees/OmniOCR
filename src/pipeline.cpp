@@ -254,7 +254,8 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                         for (const auto& stage : *stages) {
                             const auto id = stage.value("binding_id", stage.at("model").get<std::string>());
                             try {
-                                auto result = call_model_stage(*models_, stage, owned->image, stage.value("prompt", "Text Recognition:"));
+                                auto result = call_model_stage(*models_, stage, owned->image,
+                                    stage.value("prompt", "Text Recognition:"), nullptr, region.box.score);
                                 throw_if_cancelled();
                                 // A candidate is successful only after task-specific adapter decoding.
                                 // Malformed model output is handled by the same candidate fallback.

@@ -71,7 +71,7 @@ inline const Json& select_model_response(const Json& raw, const Json& stage) {
     return raw.at(Json::json_pointer(stage.at("response_path").get<std::string>()));
 }
 inline Json call_model_stage(ModelRegistry& registry, const Json& stage, const Image& image,
-                             const std::string& prompt, std::array<int, 2>* actual_size = nullptr) {
+                             const std::string& prompt, std::array<int, 2>* actual_size = nullptr, std::optional<double> score = std::nullopt) {
     const auto shape = stage_shape(stage, image);
     Image prepared;
     const Image* input = &image;
@@ -85,7 +85,7 @@ inline Json call_model_stage(ModelRegistry& registry, const Json& stage, const I
         }
         input = &prepared;
     }
-    return registry.infer(stage.at("model"), *input, prompt, actual_size);
+    return registry.infer(stage.at("model"), *input, prompt, actual_size, score);
 }
 
 inline void map_box_pixels(Box& box, double sx, double sy) {
