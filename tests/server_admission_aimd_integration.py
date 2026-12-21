@@ -30,11 +30,11 @@ def run(binary):
                 'ocr': {'backend': 'mock', 'response': {'text': 'ok'}}},
             'routes': {'text': {'model': 'ocr'}},
             'server': {'max_active_jobs': 8, 'memory_budget': {'enabled': True},
-                       'admission_aimd': {'enabled': True, 'initial_concurrency': 2,
+                       'resource_admission': {'enabled': True, 'max_concurrency': 2,
                                           'sample_interval_ms': 50, 'cooldown_ms': 50,
                                           'cgroup_memory_path': str(cgroup)}}}
         with server(binary, root, config) as base:
-            stats = lambda: request(base, '/v1/metrics')[1]['admission_aimd']
+            stats = lambda: request(base, '/v1/metrics')[1]['resource_admission']
             assert stats()['limit'] == 2 and stats()['cgroup_memory_used_bytes'] == 40
             assert finished(base, submit(base, raster))['status'] == 'succeeded'
             current.write_text('96')
@@ -51,12 +51,14 @@ def run(binary):
             assert stats()['inflight'] == 0
         # Keep enough actual HTTP clients offering work to fill the smallest
         # window, including the gaps between completion and replacement.
-        config['server']['admission_aimd'].update(
-            initial_concurrency=1, max_concurrency=2, window_ms=300, min_samples=2, settle_ms=0)
+        config['server']['resource_admission'].update(
+            max_concurrency=8)
         backend = ThreadingHTTPServer(('127.0.0.1', 0), OCRHandler)
         thread = threading.Thread(target=backend.serve_forever, daemon=True)
         thread.start()
         config['models']['ocr'] = {'backend': 'http_json', 'instances': 2,
+            'inference_aimd': {'enabled': True, 'initial_concurrency': 1,
+                'window_ms': 300, 'min_samples': 2, 'settle_ms': 0},
             'endpoint': f'http://127.0.0.1:{backend.server_port}/ocr'}
         try:
             verify_growth(binary, root, config, raster)
@@ -64,7 +66,7 @@ def run(binary):
             backend.shutdown()
             backend.server_close()
             thread.join()
-    print('PASS: AIMD gates both submit routes under pressure, recovers, and grows from a single slot under load')
+    print('PASS: Resource gate recovers; HTTP AIMD grows from a single slot under load')
 
 
 def verify_growth(binary, root, config, raster):
@@ -88,12 +90,12 @@ def verify_growth(binary, root, config, raster):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             runs = [pool.submit(load) for _ in range(8)]
             try:
-                until(lambda: request(base, '/v1/metrics')[1]['admission_aimd']['increases_total'] >= 1)
+                until(lambda: request(base, '/v1/metrics')[1]['models']['ocr']['inference_aimd']['increases_total'] >= 1)
             finally:
                 halt.set()
             for run in runs:
                 run.result()
-        assert request(base, '/v1/metrics')[1]['admission_aimd']['rejected_total'] > 0
+        assert request(base, '/v1/metrics')[1]['resource_admission']['limit'] == 8
 
 
 if __name__ == '__main__':

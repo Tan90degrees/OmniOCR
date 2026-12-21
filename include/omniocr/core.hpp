@@ -78,6 +78,7 @@ public:
     virtual bool supports_batch() const { return false; }
     virtual std::vector<Json> infer_batch(const std::vector<BatchInput>&);
     // Optional usage for feedback calibration. The pool never requires it.
+    virtual size_t last_response_bytes() const { return 0; }
     virtual size_t last_usage_tokens() const { return 0; }
     virtual size_t last_completion_tokens() const { return 0; }
 };
@@ -164,7 +165,8 @@ private:
     Page process_page(int number, const Image& image, const fs::path& output_dir,
                       int box_workers, const BoxSubmit& submit = {},
                       const CancellationToken& cancel = {},
-                      MemoryLease* memory = nullptr, MemoryLease* result = nullptr);
+                      MemoryLease* memory = nullptr, MemoryLease* result = nullptr,
+                      const fs::path& source = {});
     uint64_t estimated_page_resident_bytes(int width, int height) const;
     Json config_;
     std::map<std::string, std::vector<Json>> recognition_stages_;

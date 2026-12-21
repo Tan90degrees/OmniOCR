@@ -52,6 +52,33 @@ def run(cli, api, root):
         with Image.open(out / page['blocks'][0]['asset']) as image:
             assert image.getpixel((25, 25)) == color
 
+    import copy
+    fast=copy.deepcopy(config)
+    fast["server"]={"fair_pages":True,"stream_results":True,"memory_budget":{"enabled":True,
+        "max_pages_per_file":1,"max_result_bytes_per_file":16384}}
+    fast["document"].update(shared_frames=True,adaptive_render={"enabled":True,"max_dpi":144},
+                            region_render={"enabled":True})
+    fast["models"]["layout"]["response"]["boxes"]=[{"type":"formula","bbox":[0,0,.3,.3]}]
+    fast["postprocess"]={"cross_page_tables":{"enabled":True}}
+    long_pdf=root/"multi.pdf"
+    pdf=Canvas(str(long_pdf),pagesize=(100,100))
+    for n in range(20):
+        pdf.drawString(10,50,str(n))
+        pdf.showPage()
+    pdf.save()
+    with server(api,root,fast) as base:
+        job=submit(base,long_pdf)
+        result=finished(base,job)
+        assert result["status"]=="succeeded",result
+        pages=request(base,f"/v1/jobs/{job}/result")[1]
+        if isinstance(pages,bytes):
+            pages=json.loads(pages)
+        assert [p["page"] for p in pages["pages"]]==list(range(1,21))
+        assert all(p["width"]==200 and p["blocks"][0]["text"] for p in pages["pages"])
+        stats=request(base,"/v1/metrics")[1]["pdfium"]
+        assert stats["shared_frames"]>=20 and stats["region_renders"]>0 and stats["yields"]>=1,stats
+        assert result["memory_budget"]["bytes"]==0
+
     with server(api, root, config, with_pid=True) as (base, pid):
         def metrics():
             return request(base, '/v1/metrics')[1]['pdfium']

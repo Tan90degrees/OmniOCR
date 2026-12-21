@@ -1,5 +1,6 @@
 #include "omniocr/core.hpp"
 #include "admission_aimd.hpp"
+#include "resource_gate.hpp"
 #include "model_stage.hpp"
 #include "http_plugin.hpp"
 #include "omniocr/plugins.hpp"
@@ -126,6 +127,27 @@ void validate_config(const Json& c) {
             const uint64_t hi_h=uint64_t(max_h/factor)*factor;
             require(lo_w<=hi_w && lo_h<=hi_h && lo_w*lo_h<=max_p && hi_w*hi_h>=min_p,
                     "infeasible input_resize bounds: " + id);
+        }
+        if (m.contains("inference_aimd")) {
+            const auto& a = m.at("inference_aimd");
+            require(a.is_object(), "inference_aimd must be an object");
+            for (const auto& [key,v] : a.items()) {
+                if (key=="enabled") require(v.is_boolean(), "invalid inference_aimd.enabled");
+                else if (key=="backoff_ratio" || key=="min_throughput_gain")
+                    require(v.is_number(), "invalid inference_aimd ratio");
+                else if (key=="window_ms" || key=="cooldown_ms" || key=="settle_ms" || key=="reprobe_ms")
+                    bounded(a,key.c_str(),key=="settle_ms"?0:1,3600000);
+                else if (key=="additive_step" || key=="min_samples" || key=="min_concurrency" ||
+                         key=="initial_concurrency" || key=="max_concurrency") bounded(a,key.c_str(),1,100000);
+                else require(false,"unknown inference_aimd option: "+key);
+            }
+            auto cap=m.value("max_concurrent_requests",m.value("instances",1));
+            auto visual=m.value("vllm_visual_scheduler",Json::object());
+            if (visual.value("enabled",false)) cap=std::min(cap,visual.value("max_num_seqs",cap));
+            if (InferenceAimd::Settings(a,cap).enabled)
+                require((backend=="vllm" || backend=="http_json" || backend=="http_multipart") &&
+                    !needs_batch && !m.value("adaptive_concurrency",Json::object()).value("enabled",false),
+                    "inference_aimd requires scalar HTTP without adaptive_concurrency");
         }
         if (m.contains("adaptive_concurrency")) {
             const auto& adaptive = m.at("adaptive_concurrency");
@@ -516,7 +538,7 @@ void validate_config(const Json& c) {
         require(std::set<std::string>{"data_dir", "allowed_input_root", "host", "port", "api_key_env",
                                       "max_upload_bytes", "max_jobs", "max_active_jobs",
                                       "max_inflight_upload_bytes", "max_queued_page_bytes", "http_connections",
-                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd"}.count(key),
+                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd", "resource_admission", "stream_results", "fair_pages"}.count(key),
                 "unknown server setting: " + key);
     for (const auto* key : {"data_dir", "allowed_input_root", "api_key_env"})
         if (server.contains(key)) require(server.at(key).is_string() &&
@@ -534,8 +556,11 @@ void validate_config(const Json& c) {
     bounded(server, "connection_timeout_seconds", 1, 3600);
     bounded(server, "max_result_bytes", 1, 1ULL << 40);
     bounded(server, "max_asset_bytes", 1, 1ULL << 40);
-    if (server.contains("admission_aimd")) {
-        const auto& aimd = server.at("admission_aimd");
+    for (auto k : {"stream_results","fair_pages"})
+        if (server.contains(k)) require(server.at(k).is_boolean(), "invalid server feature flag");
+    require(!server.contains("admission_aimd") || !server.contains("resource_admission"), "duplicate admission settings");
+    if (server.contains("admission_aimd") || server.contains("resource_admission")) {
+        const auto& aimd = server.at(server.contains("resource_admission")?"resource_admission":"admission_aimd");
         require(aimd.is_object(), "server.admission_aimd must be an object");
         const std::set<std::string> counts{"min_concurrency", "initial_concurrency", "max_concurrency",
             "additive_step", "min_samples"};
@@ -543,7 +568,8 @@ void validate_config(const Json& c) {
         const std::set<std::string> ratios{"min_throughput_gain", "backoff_ratio",
             "memory_high_ratio", "memory_recover_ratio", "memory_stop_ratio"};
         for (const auto& [key, value] : aimd.items()) {
-            if (counts.count(key)) bounded(aimd, key.c_str(), 1, 100000);
+            if (key=="cpu_cores") bounded(aimd,"cpu_cores",1,65536);
+            else if (counts.count(key)) bounded(aimd, key.c_str(), 1, 100000);
             else if (timings.count(key)) bounded(aimd, key.c_str(), key == "settle_ms" ? 0 : 50, 3600000);
             else if (ratios.count(key)) require(value.is_number(), "admission_aimd." + key + " must be numeric");
             else if (key == "enabled") require(value.is_boolean(), "admission_aimd.enabled must be boolean");
@@ -552,7 +578,7 @@ void validate_config(const Json& c) {
                     "admission_aimd.cgroup_memory_path must be an absolute path");
             else require(false, "unknown admission_aimd setting: " + key);
         }
-        (void)AdmissionAimd::Settings(aimd, server.value("max_active_jobs", size_t(64)));
+        (void)ResourceGate(aimd, server.value("max_active_jobs", size_t(64)));
     }
     if (server.contains("memory_budget")) {
         const auto& budget = server.at("memory_budget");
@@ -572,6 +598,19 @@ void validate_config(const Json& c) {
         bounded(budget, "conversion_expansion_multiplier", 1, 128);
     }
     const auto doc = c.value("document", Json::object());
+    if (doc.contains("shared_frames")) require(doc.at("shared_frames").is_boolean(),"invalid shared_frames");
+    for (auto name:{"adaptive_render","region_render"}) if (doc.contains(name)) {
+        const auto& render=doc.at(name);
+        require(render.is_object(),"invalid render options");
+        if (render.contains("enabled")) require(render.at("enabled").is_boolean(),"invalid render switch");
+        bounded(render,"min_dpi",1,1200);
+        bounded(render,"max_dpi",1,1200);
+        bounded(render,"max_boxes",1,256);
+        bounded(render,"max_pixels",1,200000000);
+        bounded(render,"min_long_edge",1,14142);
+        require(render.value("min_dpi",1)<=doc.value("dpi",150) &&
+                render.value("max_dpi",1200)>=doc.value("dpi",150),"invalid render DPI range");
+    }
     positive(doc, "pdfium_workers", 4, 32);
     positive(doc, "pdfium_max_documents", 256, 100000);
     positive(doc, "dpi", 150, 1200);
