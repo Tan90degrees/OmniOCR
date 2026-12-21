@@ -160,6 +160,7 @@ Json HttpClient::request(const std::string* body, const std::vector<uint8_t>* pn
     }
     long status = 0; curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
     if (status < 200 || status >= 300) throw HttpStatusError(status);
+    response_bytes_=response.body.size();
     if (settings.value("response_format", std::string("json")) == "text") return std::move(response.body);
     return Json::parse(response.body);
 }

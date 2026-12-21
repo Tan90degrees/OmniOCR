@@ -167,26 +167,59 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 
 可将 [ACL + PaddleOCR-VL 示例](../configs/acl-paddle-vl-memory-budget.md) 合并到现有配置。首轮对照保持输入、DPI 和模型槽位不变，关联观察阶段等待、文件失败数、吞吐与 Pod 峰值。若容器仍有余量且某阶段持续等待，只增加该阶段额度；若文件频繁被同阶段拒绝，先比较其 `largest_request_bytes` 和 `limit_bytes`，区分单件超额与全局争抢。
 
-## 提取 API 的 AIMD 并发
+## 资源入口和推理出口
 
-`server.admission_aimd.enabled: true` 启用单进程共享的文件准入窗口，覆盖 `POST /v1/jobs` 和 `POST /v1/jobs/upload`。上传预留、排队、处理、取消清理和仍在排空的失败任务都占窗口。达到窗口或临界内存水位时返回 **429** 和 `Retry-After: 1`；健康检查、状态查询、取消和结果下载照常执行。降窗只限制新任务，已有任务继续完成或清理。关闭时沿用固定 `max_active_jobs`。
+以下为合并到现有配置的片段。所有新增开关默认关闭；建议先打开调度和落盘，再独立对比画质选项。
 
-| 字段 | 默认 | 作用 |
-|---|---:|---|
-| `min_concurrency` / `initial_concurrency` / `max_concurrency` | 1 / min(4, 硬上限) / 硬上限 | 文件窗口范围，硬上限为 `server.max_active_jobs` |
-| `window_ms` / `min_samples` | 5000 / 8 | 观测窗口与有效完成页的最少样本 |
-| `sample_interval_ms` / `settle_ms` | 500 / 1000 | 压力采样周期、换挡后的稳定等待 |
-| `additive_step` / `min_throughput_gain` | 2 / 0.05 | 加法探测步长与最小吞吐收益 |
-| `backoff_ratio` / `cooldown_ms` | 0.7 / 3000 | 乘法回退比例及压力回退间隔 |
-| `reprobe_ms` | 30000 | 吞吐平台或回落后再次探测的最短间隔 |
-| `memory_recover_ratio` / `memory_high_ratio` / `memory_stop_ratio` | 0.75 / 0.85 / 0.95 | 内存恢复、高水位回退和停止准入水位 |
-| `cgroup_memory_path` | 自动发现 | 可选绝对目录，手动指定含 memory 控制文件的 cgroup |
+```json
+{
+  "server": {
+    "max_active_jobs": 64, "fair_pages": true, "stream_results": true,
+    "memory_budget": {"enabled": true, "max_pages_per_file": 4},
+    "resource_admission": {"enabled": true, "cpu_cores": 60, "sample_interval_ms": 500,
+      "memory_recover_ratio": 0.75, "memory_high_ratio": 0.85, "memory_stop_ratio": 0.95}
+  },
+  "document": {
+    "dpi": 150, "shared_frames": true,
+    "adaptive_render": {"enabled": true, "min_dpi": 96, "max_dpi": 240, "min_long_edge": 1600},
+    "region_render": {"enabled": true, "max_boxes": 8, "max_pixels": 1003520}
+  },
+  "models": {
+    "ocr": {"max_concurrent_requests": 128, "inference_aimd": {
+      "enabled": true, "initial_concurrency": 16, "min_concurrency": 2,
+      "window_ms": 2000, "min_samples": 8, "settle_ms": 500,
+      "cooldown_ms": 3000, "reprobe_ms": 15000, "backoff_ratio": 0.7,
+      "additive_step": 4, "min_throughput_gain": 0.03
+    }}
+  }
+}
+```
 
-控制器用没有块级错误的完成页/秒估算吞吐。窗口至少有 60% 的时间占满且样本够用才探测（样本不足时可累计最多约六个窗口）：启动从小窗口倍增，收益不足退回前一档，稳定后按固定步长探测；吞吐明显下降或有压力时乘法回退。持续填满窗口产生的 429 是需求表现；单文件自身超预算、取消和无效文件也不会作为全局过载反馈。全局预算仍有人等待时暂停探测；全局预算等待超时或保留结果空间用尽会触发回退。
+入口不爬坡。路径和上传共用文件上限，资源正常时立即开放到 max_concurrency（默认 max_active_jobs）。
+内存高水位降至 min_concurrency（默认 1），临界返回 429，恢复有滞回。按 cgroup v2 cpu.stat
+的 usage_usec 和配置的 cpu_cores 算利用率，95% 时冻结增长、85% 以下恢复。默认 /sys/fs/cgroup，
+可用 cgroup_memory_path 覆盖；CPU 不可用或未配置时只用内存与预算等待信号。已接收任务继续排空。
+旧 server.admission_aimd 是入口兼容别名，旧探测参数不再生效；迁移时把探测参数放到模型。
+指标 resource_admission 与旧别名均可读取。
 
-内存采样读取 cgroup v2 `memory.current`/`memory.max` 或 v1 `memory.usage_in_bytes`/`memory.limit_in_bytes`，用可见层级中使用率最高的一层；会计入该层容器的进程、子进程与文件缓存。达到停止水位后降至高水位才恢复接受新任务；降至恢复水位且冷却完成才重新探测。没有可读取的有限 cgroup 上限时，指标会显示 `cgroup_memory_available=false`，控制器继续使用全局配额与吞吐信号。cgroup 用量上报及 AIMD 都有采样间隔，仍需保留容器内存余量并开启[按文件的内存预算](#按文件的内存预算)。
+出口只根据各 HTTP 模型实际槽位饱和度、成功请求/s 和后端过载信号调节。饱和后慢启动、加性探测、
+收益不足回到前次窗口，429/503/超时乘性退避，冷却期不重复降窗。支持标量 vllm、http_json、
+http_multipart，可与视觉分桶共用，不与旧 adaptive_concurrency token 控制器或原生 batch 混用。
+上限取物理槽位和视觉 max_num_seqs 较小值。观察 models.<id>.inference_aimd、
+response_peak_bytes、response_bytes_total；校准 max_response_bytes 必须覆盖长表格。
+要达到 128 还需要足量 BOX 工作者或异步识别并发；监控入口等待和出口饱和度后再增大。
 
-`GET /v1/metrics` 的 `admission_aimd` 展示 `limit`、`inflight`、`phase`、`last_reason`、吞吐和饱和度、升降次数、拒绝次数及内存水位。固定页尺寸和文件组合做首轮对比，因为扫描大页与文本小页会带来不同的处理成本。异步作业入口 202 仅表示已接收，不用于计算提取吞吐。该窗口与现有 vLLM/HTTP 模型并发独立，多个副本各自持有窗口。
+fair_pages 对原生 PDF 逐页检查竞争，按同优先级轮转，窗口取 page_workers / 活跃文件数
+（至少 1），受每文件预算上限约束，资源紧张缩为 1。每段最多 16 页，恢复时重开文件，
+输入路径在作业期间必须保持不变。转换件和 TIFF 仍连续读取。stream_results 将页面按编号写入
+作业目录 .pages，按序流式生成两种结果；跨页表格回读前页及根页，合并时独占 finalize_bytes，
+超预算失败。使用有容量限制的磁盘，预留中间文件和最终结果的空间；下载仍受 max_result_bytes 限制。
+
+shared_frames 使用匿名 memfd，主进程读入自有 RGB，创建失败回退 Socket。adaptive_render
+在 PDFium 子进程中检查最多 256 个顶层对象，矢量小页或小字体允许提高清晰度，单一整页扫描图
+参考双轴有效分辨率，复杂对象保持基准。region_render 只处理 REST 原生 PDF 的少量 bbox 识别框，
+对小字、表格、公式在空闲 Worker 上尝试 2 倍局部渲染，忙时复用原图，保持页面坐标。
+吞吐和质量需要分别测量。pdfium 指标含 shared_frames、adjusted_pages、region_renders、yields。
 
 ## 输入格式
 

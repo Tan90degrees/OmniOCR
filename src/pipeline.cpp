@@ -1,3 +1,4 @@
+#include "document_reader.hpp"
 #include "omniocr/core.hpp"
 #include "omniocr/plugins.hpp"
 #include "recognition_pool.hpp"
@@ -89,7 +90,7 @@ Json Pipeline::recognition_metrics() {
 }
 Page Pipeline::process_page(int number, const Image& image, const fs::path& output_dir,
                             int box_workers, const BoxSubmit& submit, const CancellationToken& cancel,
-                            MemoryLease* budget, MemoryLease* result_budget) {
+                            MemoryLease* budget, MemoryLease* result_budget, const fs::path& source) {
     CancellationScope page_scope(cancel.get());
     throw_if_cancelled();
     if (config_.contains("page_model")) {
@@ -192,6 +193,12 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 stop = true;
             }
         };
+        const auto document=config_.value("document",Json::object());
+        const auto detail=document.value("region_render",Json::object());
+        const bool local_pdf=detail.value("enabled",false) &&
+            (source.extension()==".pdf" || source.extension()==".PDF") &&
+            boxes.size()<=detail.value("max_boxes",size_t(8));
+        const auto source_bytes=local_pdf?fs::file_size(source):0;
         const std::string wildcard = "*";
         auto work_one = [&](size_t i) {
             CancellationScope box_scope(cancel.get());
@@ -209,6 +216,17 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 if (route->value("cropper", std::string("bbox_crop")) == "polygon_mask_crop" &&
                     region.box.polygon.empty() && route->value("crop_fallback", std::string{}) == "bbox_crop")
                     region.box.extensions["omniocr.crop_fallback"] = "bbox_crop";
+                int factor=1;
+                std::array<int,4> rect_px{};
+                if (local_pdf && stages && !route->value("save_crop",false) &&
+                    route->value("cropper",std::string("bbox_crop"))=="bbox_crop") {
+                    rect_px=image.crop_bounds(region.box.bbox);
+                    const int w=rect_px[2]-rect_px[0], h=rect_px[3]-rect_px[1];
+                    const auto pixels=uint64_t(w)*h;
+                    if ((h<48 || region.box.type=="formula" || region.box.type=="table") &&
+                        pixels*4<=detail.value("max_pixels",1003520u) &&
+                        pixels*4<=uint64_t(image.width)*image.height) factor=2;
+                }
                 MemoryLease crop_budget;
                 if (budget && *budget) {
                     using namespace memory;
@@ -218,7 +236,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                         const auto& rect = cropper == "polygon_mask_crop" && !region.box.polygon.empty() &&
                             region.box.crop_bbox ? *region.box.crop_bbox : region.box.bbox;
                         const auto [x0, y0, x1, y1] = image.crop_bounds(rect);
-                        shape.width = x1 - x0; shape.height = y1 - y0;
+                        shape.width = (x1 - x0)*factor; shape.height = (y1 - y0)*factor;
                     }
                     if (region.box.rotation == 90 || region.box.rotation == 270)
                         std::swap(shape.width, shape.height);
@@ -230,9 +248,16 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                     if (stages) for (const auto& stage : *stages)
                         scratch = std::max(scratch, stage_workspace(*models_, stage, shape,
                             stage.value("prompt", "Text Recognition:")));
+                    if (factor>1) {
+                        const auto pdf_base=config_.value("server",Json::object()).value("memory_budget",Json::object())
+                            .value("pdf_base_bytes",32*MiB);
+                        scratch=std::max(scratch,add(add(pdf_base,mul(source_bytes,2)),mul(pixels,12)));
+                    }
                     crop_budget = budget->reserve(box, add(base, scratch));
                 }
-                auto crop = crop_region(image, region.box, *route);
+                std::optional<Image> hd;
+                if (factor>1) hd=render_region(source,document,number,image.width,image.height,rect_px,factor);
+                auto crop = hd ? std::move(*hd) : crop_region(image, region.box, *route);
                 if (region.box.rotation) crop = crop.rotate(region.box.rotation);
                 if (action == "image" || route->value("save_crop", false)) {
                     fs::create_directories(output_dir / "assets");

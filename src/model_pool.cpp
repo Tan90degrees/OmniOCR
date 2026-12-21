@@ -1,3 +1,4 @@
+#include "admission_aimd.hpp"
 #include "memory_budget.hpp"
 #include "omniocr/core.hpp"
 #include "backends/http_client.hpp"
@@ -83,6 +84,11 @@ struct ModelRegistry::Impl {
         bool stopping = false;
         // All feedback and leases are protected by mutex. max_concurrent is a
         // physical request ceiling; the adaptive window controls token budget.
+        std::unique_ptr<InferenceAimd> aimd;
+        size_t ceiling() const {
+            return aimd ? aimd->limit() : size_t(visual_scheduler ?
+                std::min(max_concurrent, server_max_seqs) : max_concurrent);
+        }
         bool adaptive = false;
         int minimum = 1, target = 1, window_ms = 5000, min_samples = 8, cooldown_ms = 3000;
         int pixels_per_token = 784, expected_output_tokens = 512;
@@ -97,6 +103,7 @@ struct ModelRegistry::Impl {
         size_t stale_inflight = 0;
         uint64_t completed_total = 0, failed_total = 0, overload_total = 0;
         std::map<std::string, uint64_t> failure_counts;
+        uint64_t response_peak=0,response_total=0;
         uint64_t backend_calls_total = 0, usage_samples_total = 0;
         uint64_t actual_prompt_tokens_total = 0, actual_completion_tokens_total = 0;
         double backend_latency_ms_total = 0;
@@ -191,14 +198,14 @@ struct ModelRegistry::Impl {
         // A single oversized prompt may still run (vLLM may chunk prefill).
         void plan_visual_wave() {
             if (!dispatch_wave.empty() || scalar_queue.empty() || available.empty() ||
-                inflight >= size_t(server_max_seqs)) return;
+                inflight >= ceiling()) return;
             const size_t capacity = std::min({available.size(), scalar_queue.size(),
-                size_t(server_max_seqs) - inflight});
+                ceiling() - inflight});
             const auto now = std::chrono::steady_clock::now();
             // Waiters enter under the pool mutex, so queue order is arrival order.
             const auto oldest = scalar_queue.begin();
             if (visual_wait_ms && scalar_queue.size() < std::min(available.size(),
-                size_t(server_max_seqs) - inflight) &&
+                ceiling() - inflight) &&
                 now - oldest->queued_at < std::chrono::milliseconds(visual_wait_ms)) return;
             size_t work = 0;
             size_t target = capacity;
@@ -332,6 +339,11 @@ struct ModelRegistry::Impl {
             const size_t output = success ? models[index]->last_completion_tokens() : 0;
             std::lock_guard<std::mutex> guard(mutex);
             ++backend_calls_total;
+            if (success) {
+                const uint64_t bytes=models[index]->last_response_bytes();
+                response_peak=std::max(bytes,response_peak);
+                response_total+=bytes;
+            }
             backend_latency_ms_total += ms;
             if (total && total >= output) {
                 ++usage_samples_total;
@@ -345,7 +357,7 @@ struct ModelRegistry::Impl {
                                    inflight_tokens <= current_token_budget - tokens));
         }
         uint64_t next_admissible() {
-            if (scalar_queue.empty() || available.empty()) return std::numeric_limits<uint64_t>::max();
+            if (inflight >= ceiling() || scalar_queue.empty() || available.empty()) return std::numeric_limits<uint64_t>::max();
             if (visual_scheduler) {
                 plan_visual_wave();
                 return dispatch_wave.empty() ? std::numeric_limits<uint64_t>::max() : dispatch_wave.front();
@@ -497,9 +509,11 @@ struct ModelRegistry::Impl {
         }
         Json metrics() {
             std::lock_guard<std::mutex> guard(mutex);
-            return {{"strategy", adaptive ? "adaptive" : visual_scheduler ? "visual_bucket" : "fixed"},
-                    {"concurrency_limit", adaptive ? target : visual_scheduler ?
-                        std::min(max_concurrent, server_max_seqs) : max_concurrent},
+            return {{"strategy", aimd ? "inference_aimd" : adaptive ? "adaptive" : visual_scheduler ? "visual_bucket" : "fixed"},
+                    {"concurrency_limit", ceiling()},
+                    {"inference_aimd", aimd ? aimd->metrics() : Json{{"enabled",false}}},
+                    {"response_limit_bytes", response_bytes},{"response_peak_bytes",response_peak},
+                    {"response_bytes_total",response_total},
                     {"max_concurrency", max_concurrent}, {"inflight", inflight},
                     {"inflight_estimated_tokens", inflight_tokens},
                     {"token_budget", adaptive ? token_budget : 0},
@@ -697,7 +711,7 @@ struct ModelRegistry::Impl {
                 auto wake = std::min(deadline,
                     std::chrono::steady_clock::now() + std::chrono::milliseconds(20));
                 if (visual_scheduler && !scalar_queue.empty() && available.size() &&
-                    inflight < size_t(server_max_seqs) && dispatch_wave.empty()) {
+                    inflight < ceiling() && dispatch_wave.empty()) {
                     wake = std::min(wake, scalar_queue.front().queued_at +
                         std::chrono::milliseconds(visual_wait_ms));
                 }
@@ -729,6 +743,7 @@ struct ModelRegistry::Impl {
                 std::chrono::steady_clock::now() - queued_at).count();
             size_t index = available.front(); available.pop_front();
             ++inflight;
+            if (aimd) aimd->active(inflight);
             if (adaptive) inflight_tokens += tokens;
             if (visual_scheduler) {
                 inflight_visual_tokens += waiter.visual;
@@ -747,6 +762,10 @@ struct ModelRegistry::Impl {
                       pool.available.push_back(index);
                       if (!pool.adaptive) {
                           --pool.inflight;
+                          if (pool.aimd) {
+                              pool.aimd->complete(!failed, overloaded);
+                              pool.aimd->active(pool.inflight);
+                          }
                           if (pool.visual_scheduler) pool.inflight_visual_tokens -= visual;
                           ++pool.completed_total;
                           if (failed) ++pool.failed_total;
@@ -778,6 +797,10 @@ struct ModelRegistry::Impl {
                     return response;
                 } catch (const HttpStatusError& e) {
                     lease.overloaded = e.status == 429 || e.status == 503;
+                    note_failure(std::current_exception());
+                    throw;
+                } catch (const HttpTransportError& e) {
+                    lease.overloaded = e.kind == HttpTransportError::Timeout && !cancellation_requested();
                     note_failure(std::current_exception());
                     throw;
                 } catch (...) { note_failure(std::current_exception()); throw; }
@@ -992,6 +1015,12 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory) : impl_(s
                 throw std::runtime_error("model does not support native batching: " + id);
             pool->models.push_back(std::move(model));
             if (i < pool->max_concurrent) pool->available.push_back(size_t(i));
+        }
+        if (config.value("inference_aimd", Json::object()).value("enabled", false)) {
+            if (pool->adaptive || pool->batching || pool->workspace != Impl::Pool::Workspace::Http)
+                throw std::runtime_error("inference_aimd requires scalar HTTP without adaptive_concurrency");
+            pool->aimd = std::make_unique<InferenceAimd>(
+                InferenceAimd::Settings(config.at("inference_aimd"), pool->ceiling()));
         }
         if (pool->adaptive && pool->batching)
             throw std::runtime_error("adaptive_concurrency does not support native batching: " + id);

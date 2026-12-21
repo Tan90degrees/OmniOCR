@@ -1,3 +1,5 @@
+#include "../src/page_spool.hpp"
+#include "../src/resource_gate.hpp"
 #include "../src/admission_aimd.hpp"
 #include "../src/cgroup_memory.hpp"
 #include <fstream>
@@ -6,49 +8,49 @@
 using namespace omniocr;
 using namespace std::chrono_literals;
 namespace {
-const AdmissionAimd::Time start{};
+const InferenceAimd::Time start{};
 void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
-AdmissionAimd::Settings config() {
-    return AdmissionAimd::Settings(Json{{"min_concurrency", 1}, {"initial_concurrency", 2},
+InferenceAimd::Settings config() {
+    return InferenceAimd::Settings(Json{{"min_concurrency", 1}, {"initial_concurrency", 2},
         {"max_concurrency", 8}, {"window_ms", 1000}, {"settle_ms", 0}, {"reprobe_ms", 3000},
         {"cooldown_ms", 1000}, {"min_samples", 2}}, 16);
 }
-void complete(AdmissionAimd& c, int pages, AdmissionAimd::Time t) {
-    for (int i = 0; i < pages; ++i) c.completed_page(t);
+void complete(InferenceAimd& c, int pages, InferenceAimd::Time t) {
+    for (int i = 0; i < pages; ++i) c.complete(true,false,t);
 }
 void explore() {
-    AdmissionAimd c(config(), start);
+    InferenceAimd c(config(), start);
     c.active(1, start);
     complete(c, 2, start + 500ms);
-    c.sample({}, start + 1s);
+    c.complete(true,false,start + 1s);
     check(c.limit() == 2, "unsaturated service must not ramp");
     c.active(2, start + 1s);
-    for (int j = 0; j < 30; ++j) c.rejection(false);
+
     complete(c, 8, start + 1500ms);
-    c.sample({}, start + 2s);
+    c.complete(true,false,start + 2s);
     check(c.limit() == 4, "slow start should grow on saturated useful output");
     c.active(4, start + 2s);
     complete(c, 8, start + 2500ms);
-    c.sample({}, start + 3s);
+    c.complete(true,false,start + 3s);
     check(c.limit() == 2 && c.metrics(start + 3s)["last_reason"] == "throughput_flat",
           "flat throughput must return to last effective limit");
     c.active(2, start + 3s);
     for (int t = 4; t <= 6; ++t) {
         complete(c, 8, start + std::chrono::seconds(t) - 10ms);
-        c.sample({}, start + std::chrono::seconds(t));
+        c.complete(true,false,start + std::chrono::seconds(t));
     }
     check(c.limit() == 4 && c.metrics(start + 6s)["last_reason"] == "additive_probe",
           "hold must re-probe additively");
     c.active(4, start + 6s);
     complete(c, 4, start + 6500ms);
-    c.sample({}, start + 7s);
+    c.complete(true,false,start + 7s);
     check(c.limit() == 2 && c.metrics(start + 7s)["last_reason"] == "throughput_regression",
           "throughput regression must cut load");
 }
 void single_slot_replacement() {
     auto cfg = config();
     cfg.initial = 1;
-    AdmissionAimd c(cfg, start);
+    InferenceAimd c(cfg, start);
     c.active(1, start);
     for (int i = 1; i <= 4; ++i) {
         const auto now = start + 200ms * i;
@@ -56,31 +58,51 @@ void single_slot_replacement() {
         c.active(0, now);
         c.active(1, now + 10ms);
     }
-    c.sample({}, start + 1s);
+    c.complete(true,false,start + 1s);
     check(c.limit() == 2, "brief idle replacement gaps must not prevent ramp from 1");
 }
 void pressure() {
     auto cfg = config();
     cfg.initial = 8;
-    AdmissionAimd c(cfg, start);
+    InferenceAimd c(cfg, start);
     c.active(8, start);
-    c.sample({96, 100}, start + 300ms);
-    check(c.critical() && c.limit() == 5, "critical memory must close admission and reduce limit");
-    check(c.metrics(start + 300ms)["inflight"] == 8, "backoff must not cancel existing jobs");
-    c.sample({91, 100}, start + 700ms);
-    check(c.critical() && c.limit() == 5, "critical hysteresis and cooldown");
-    c.sample({80, 100}, start + 1400ms);
-    check(!c.critical() && c.limit() == 3, "pressure persists until recovery watermark");
-    c.sample({73, 100}, start + 2400ms);
-    check(!c.critical() && c.limit() == 3, "recovery must not jump to old limit");
-    c.active(3, start + 2400ms);
-    complete(c, 10, start + 3s);
-    c.sample({73, 100, 0, true}, start + 3400ms);
-    check(c.limit() == 3, "global memory wait should inhibit growth");
-    c.sample({73, 100, 1}, start + 3500ms);
-    check(c.limit() == 2, "global budget exhaustion should reduce limit");
-    c.sample({73, 100, 1}, start + 4500ms);
-    check(c.limit() == 2, "do not replay old budget pressure");
+    c.complete(false,true,start+300ms);
+    check(c.limit()==5,"overload must back off");
+    c.complete(false,true,start+500ms);
+    check(c.limit()==5,"a burst must not compound cuts");
+    ResourceGate gate(Json{{"cpu_cores",4}},8);
+    gate.active(3);
+    gate.sample(96,100);
+    check(gate.critical() && gate.limit()==1,"critical gate");
+    gate.sample(80,100);
+    check(!gate.critical() && gate.limit()==1,"memory hysteresis");
+    gate.sample(70,100,0,false,4);
+    check(gate.limit()==3,"CPU pressure");
+    gate.sample(70,100,0,false,2);
+    check(gate.limit()==8 && c.limit()==5,"independent resource recovery");
+}
+void streaming_tables() {
+    TempDir dir;
+    PageSpool spool(dir.path);
+    Document doc;
+    doc.source="mixed";
+    for (int n=1;n<=3;++n) {
+        Region r;
+        r.box.type="table";
+        r.box.reading_order=0;
+        r.box.source_index=n;
+        r.box.bbox={0,0,100,100};
+        r.text="<table><tr><th>H</th></tr><tr><td>"+std::to_string(n)+"</td></tr></table>";
+        doc.pages.push_back(Page{n,100,100,{r}});
+    }
+    for (int n:{2,0,1}) spool.write(doc.pages[n]);
+    Json post={{"cross_page_tables",{{"enabled",true}}}};
+    spool.finish(3,doc.source,post,0,1<<20);
+    postprocess_document(doc,post);
+    std::ifstream in(dir.path/"result.json");
+    check(Json::parse(in)==document_json(doc),"spooled table chain differs from in-memory output");
+    std::ifstream md(dir.path/"result.md");
+    check(std::string(std::istreambuf_iterator<char>(md),{})==document_markdown(doc),"markdown ordering");
 }
 void cgroup() {
     TempDir tmp;
@@ -110,6 +132,7 @@ int main() {
         explore();
         single_slot_replacement();
         pressure();
+        streaming_tables();
         cgroup();
         std::cout << "PASS: throughput exploration, memory pressure, cooldown and cgroup detection\n";
     } catch (const std::exception& e) {

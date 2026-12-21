@@ -22,6 +22,7 @@ class HttpClient {
 public:
     explicit HttpClient(Json settings);
     ~HttpClient();
+    size_t response_bytes() const { return response_bytes_; }
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
     Json post(const Json& payload);
@@ -31,6 +32,7 @@ private:
     Json request(const std::string* body, const std::vector<uint8_t>* png,
                  const std::string& image_field, const Json& fields,
                  const Json* envelope = nullptr);
+    size_t response_bytes_=0;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

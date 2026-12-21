@@ -29,28 +29,6 @@ HTTP 响应预算基于模型的 `max_response_bytes`。按真实表格、长文
 
 详情见 [REST 服务内存预算](../docs/server.md#按文件的内存预算)。
 
-## 同时启用提取 API 的自适应窗口
+## 入口限流和推理 AIMD
 
-将下列字段合并到同一个 `server` 节点：
-
-```json
-{
-  "max_active_jobs": 64,
-  "admission_aimd": {
-    "enabled": true,
-    "min_concurrency": 2,
-    "initial_concurrency": 4,
-    "max_concurrency": 32,
-    "additive_step": 2,
-    "window_ms": 5000,
-    "min_samples": 8,
-    "min_throughput_gain": 0.05,
-    "backoff_ratio": 0.7,
-    "memory_recover_ratio": 0.75,
-    "memory_high_ratio": 0.85,
-    "memory_stop_ratio": 0.95
-  }
-}
-```
-
-先检查 `/v1/metrics` 的 `admission_aimd.cgroup_memory_available`，再通过固定负载观察 `limit`、`last_reason` 和 `window_pages_per_second`。窗口单位是文件；服务端 vLLM 的 `max-num-seqs` 和客户端模型槽位沿用原配置。
+见[配置片段和监控指标](../docs/server.md#资源入口和推理出口)。模型出口最大并发为 128，入口根据资源余量独立控制。

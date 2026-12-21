@@ -63,6 +63,9 @@ public:
         }
     }
     bool supports_batch() const override { return config_.at("backend") == "http_json" && !!batch_client_; }
+    size_t last_response_bytes() const override {
+        return batch_client_ ? batch_client_->response_bytes() : client_.response_bytes();
+    }
     size_t last_usage_tokens() const override { return last_tokens_; }
     size_t last_completion_tokens() const override { return last_completion_tokens_; }
     std::vector<Json> infer_batch(const std::vector<BatchInput>& inputs) override {

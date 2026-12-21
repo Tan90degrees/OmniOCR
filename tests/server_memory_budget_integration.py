@@ -170,6 +170,33 @@ def run(binary):
                 assert office_profile['zip_declared_expanded_bytes'] == 250_000, office_profile
                 assert office_profile['source_bytes'] < 1024, office_profile
                 empty(base)
+            # A long PDF waiting for OCR must release the only reader and
+            # renderer. A second file can then enter an independent model slot.
+            fair = copy.deepcopy(config)
+            fair['execution'].update(document_workers=1)
+            fair['document'].update(pdfium_workers=1)
+            fair['server'].update(fair_pages=True, stream_results=True)
+            fair['server']['memory_budget'].update(box_bytes=1 << 20, page_bytes=2 << 20)
+            multi = root / 'long.pdf'
+            writer = Canvas(str(multi), pagesize=(72, 72))
+            for n in range(5):
+                writer.drawString(10, 30, str(n))
+                writer.showPage()
+            writer.save()
+            backend.entered.clear()
+            backend.release.clear()
+            with server(binary, root, fair) as base:
+                first = submit(base, multi)
+                assert backend.entered.wait(5)
+                second = submit(base, small_pdf)
+                try:
+                    until(lambda: request(base, '/v1/metrics')[1]['models']['ocr']['inflight'] == 2)
+                    assert status(base, first)['pages_completed'] == 0
+                finally:
+                    backend.release.set()
+                assert finished(base, second)['status'] == 'succeeded'
+                assert finished(base, first)['pages_completed'] == 5
+                empty(base)
             count_limited = copy.deepcopy(config)
             count_limited['models']['layout']['response']['boxes'] *= 2
             count_limited['server']['memory_budget']['box_bytes'] = 1 << 20

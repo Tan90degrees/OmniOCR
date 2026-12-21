@@ -49,6 +49,7 @@ public:
     explicit operator bool() const { return owner_ != nullptr; }
     MemoryLease reserve(memory::Stage stage, uint64_t bytes) const;
     void require_at_least(uint64_t bytes) const;
+    uint64_t bytes() const { return bytes_; }
     void shrink(uint64_t bytes);
     void retain(uint64_t extra);
 };
