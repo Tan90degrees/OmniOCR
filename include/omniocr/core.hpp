@@ -63,7 +63,16 @@ class Model {
 public:
     virtual ~Model() = default;
     virtual Json infer(const Image&, const std::string& prompt) = 0;
-    struct BatchInput { const Image* image; std::string prompt; };
+    // Only recognition crops have a detector score. Keep existing backends
+    // source compatible when they do not consume box metadata.
+    virtual Json infer_scored(const Image& image, const std::string& prompt, std::optional<double>) {
+        return infer(image, prompt);
+    }
+    struct BatchInput {
+        const Image* image;
+        std::string prompt;
+        std::optional<double> score = std::nullopt;
+    };
     // Only native batch-capable backends opt in. An ordinary plugin keeps its
     // v1 single-request behavior and cannot silently serialize a batch.
     virtual bool supports_batch() const { return false; }
@@ -85,7 +94,7 @@ public:
     std::array<int, 2> input_size(const std::string& id, const Image&) const;
     uint64_t estimated_workspace_bytes(const std::string& id, const Image&, size_t prompt_bytes = 0) const;
     Json infer(const std::string& id, const Image&, const std::string& prompt,
-               std::array<int, 2>* actual_size = nullptr);
+               std::array<int, 2>* actual_size = nullptr, std::optional<double> score = std::nullopt);
     Json scheduler_metrics();
 private:
     struct Impl;
