@@ -1,5 +1,6 @@
 #include "omniocr/tensor.hpp"
 #include "http_client.hpp"
+#include "../http_plugin.hpp"
 #include <stdexcept>
 
 namespace omniocr {
@@ -8,10 +9,29 @@ class HttpModel final : public Model {
     Json config_;
     HttpClient client_;
     std::unique_ptr<HttpClient> batch_client_;
+    HttpPlugin plugin_;
+
+    Json post(HttpClient& client, Json payload, bool batch = false) {
+        if (!plugin_) return client.post(payload);
+        throw_if_cancelled();
+        payload["phase"] = "request";
+        auto envelope = plugin_(payload, batch);
+        payload = nullptr;
+        const bool decode = envelope.value("decode_response", false);
+        auto response = client.post_envelope(envelope);
+        if (!decode) return response;
+        throw_if_cancelled();
+        envelope = nullptr;
+        Json input = {{"phase", "response"}};
+        input["response"] = std::move(response);
+        return plugin_(input, batch);
+    }
+
     size_t last_tokens_ = 0;
     size_t last_completion_tokens_ = 0;
 public:
-    explicit HttpModel(Json config) : config_(std::move(config)), client_(config_) {
+    HttpModel(Json config, size_t index) : config_(std::move(config)), client_(config_) {
+        if (config_.contains("request_plugin")) plugin_ = make_http_plugin(config_, index);
         if (config_.contains("batch_endpoint")) {
             auto settings = config_;
             settings["endpoint"] = config_.at("batch_endpoint");
@@ -30,7 +50,7 @@ public:
             requests.push_back({{"image", "data:image/png;base64," + base64(input.image->png())},
                 {"width", input.image->width}, {"height", input.image->height}, {"prompt", input.prompt}});
         }
-        auto response = batch_client_->post({{"requests", std::move(requests)}});
+        auto response = post(*batch_client_, {{"requests", std::move(requests)}}, true);
         const auto& results = response.at("results");
         if (!results.is_array() || results.size() != inputs.size())
             throw std::runtime_error("HTTP batch response count mismatch");
@@ -46,7 +66,7 @@ public:
         }
         const auto data = "data:image/png;base64," + base64(image.png());
         if (config_.at("backend") == "http_json")
-            return client_.post({{"image", data}, {"prompt", prompt}, {"width", image.width}, {"height", image.height}});
+            return post(client_, {{"image", data}, {"prompt", prompt}, {"width", image.width}, {"height", image.height}});
         Json messages = Json::array();
         if (config_.contains("system_prompt")) messages.push_back({{"role", "system"}, {"content", config_.at("system_prompt")}});
         messages.push_back({{"role", "user"}, {"content", Json::array({
@@ -89,7 +109,7 @@ public:
 }
 std::unique_ptr<Model> make_legacy_model(const Json& config, size_t instance) {
     const auto backend = config.at("backend").get<std::string>();
-    if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") return std::make_unique<HttpModel>(config);
+    if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") return std::make_unique<HttpModel>(config, instance);
     if (backend == "mock") return std::make_unique<MockModel>(config);
     if (backend == "onnx") return make_local_model(config, make_onnx_engine(config));
     if (backend == "acl") return make_local_model(config, make_acl_engine(config, instance));

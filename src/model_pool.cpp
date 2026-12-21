@@ -826,6 +826,9 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory) : impl_(s
         pool->fixed_workspace = config.value("memory_workspace_bytes", uint64_t(0));
         if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") {
             pool->workspace = Impl::Pool::Workspace::Http;
+            // ABI output may expand a tiny crop into a full 32 MiB envelope.
+            if (config.contains("request_plugin"))
+                pool->fixed_workspace = memory::add(pool->fixed_workspace, 64 * memory::MiB);
             pool->response_bytes = config.value("max_response_bytes", 16 * memory::MiB);
             pool->payload_overhead = config.value("parameters", Json::object()).dump().size() +
                 config.value("system_prompt", std::string{}).size() + config.value("form_fields", Json::object()).dump().size();

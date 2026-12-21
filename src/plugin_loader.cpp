@@ -1,5 +1,6 @@
 #include "omniocr/plugins.hpp"
 #include "omniocr/plugin_abi.h"
+#include "http_plugin.hpp"
 #include <dlfcn.h>
 #include <cstddef>
 #include <cstring>
@@ -19,6 +20,10 @@ struct SharedLibrary {
 };
 std::map<std::string, std::shared_ptr<SharedLibrary>>& libraries() {
     static std::map<std::string,std::shared_ptr<SharedLibrary>> result; return result;
+}
+auto& http_plugins() {
+    static std::map<std::string, std::shared_ptr<SharedLibrary>> result;
+    return result;
 }
 std::mutex& library_mutex() { static std::mutex result; return result; }
 class Instance {
@@ -91,7 +96,10 @@ void install(const std::shared_ptr<SharedLibrary>& library) {
     const std::string id=library->api->plugin_id;
     const std::string kind=library->api->kind;
     if (id.empty() || id.size()>128) throw std::runtime_error("invalid plugin identifier");
-    if (kind=="backend") {
+    if (kind=="http_request") {
+        if (!http_plugins().emplace(id, library).second)
+            throw std::runtime_error("duplicate HTTP request plugin: " + id);
+    } else if (kind=="backend") {
         register_backend(id,[library](const Json& config,size_t index) {
             return std::make_unique<DynamicModel>(library,config,index);
         });
@@ -116,6 +124,20 @@ void install(const std::shared_ptr<SharedLibrary>& library) {
     } else throw std::runtime_error("unsupported plugin kind: "+kind);
 }
 } // namespace
+bool has_http_plugin(const std::string& id, bool batch) {
+    std::lock_guard<std::mutex> guard(library_mutex());
+    auto it = http_plugins().find(id);
+    return it != http_plugins().end() && (!batch || it->second->api_v2);
+}
+HttpPlugin make_http_plugin(const Json& config, size_t index) {
+    std::shared_ptr<SharedLibrary> library;
+    {
+        std::lock_guard<std::mutex> guard(library_mutex());
+        library = http_plugins().at(config.at("request_plugin").get<std::string>());
+    }
+    auto instance = std::make_shared<Instance>(std::move(library), config, index);
+    return [instance](const Json& input, bool batch) { return instance->execute(input, batch); };
+}
 void load_plugins(const Json& config) {
     if (!config.contains("plugins")) return;
     const auto& declared=config.at("plugins");
