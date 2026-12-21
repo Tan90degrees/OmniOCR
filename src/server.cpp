@@ -266,7 +266,6 @@ class ServerScheduler {
         if (job->state != "cancelling" || job->reader_running || job->pages_running ||
             job->finalizer_running || job->cleanup_queued)
             return false;
-        job->spool.reset();
         job->pages.clear();
         job->cleanup_queued = true;
         cleanup_queue_.push_back(job);
@@ -284,6 +283,7 @@ class ServerScheduler {
                 cleanup_queue_.pop_front();
             }
             std::error_code error;
+            job->spool.reset();
             fs::remove_all(job->output, error);
             {
                 std::lock_guard<std::mutex> guard(mutex_);
@@ -391,6 +391,11 @@ class ServerScheduler {
         }
         changed_.notify_all();
     }
+    size_t page_window_locked() const {
+        if (admission_ && admission_->constrained()) return 1;
+        const auto share=std::max<size_t>(1,options_.page_workers/std::max<size_t>(1,active_jobs_));
+        return memory_ ? std::min(share,memory_settings_.value("max_pages_per_file",size_t(2))) : share;
+    }
     void reader() {
         while (true) {
             std::shared_ptr<Job> job;
@@ -403,10 +408,10 @@ class ServerScheduler {
                         auto next=waiting_.top();
                         waiting_.pop();
                         if (next->cancel->load()) continue;
-                        auto window=std::max<size_t>(1,options_.page_workers/std::max<size_t>(1,active_jobs_));
-                        if (memory_) window=std::min(window,memory_settings_.value("max_pages_per_file",size_t(2)));
-                        if (admission_ && admission_->constrained()) window=1;
-                        if (!next->queued_reader || next->outstanding<window) { job=next; break; }
+                        if (!next->queued_reader || next->outstanding<page_window_locked()) {
+                            job=next;
+                            break;
+                        }
                         blocked.push(next);
                     }
                     while (!blocked.empty()) { waiting_.push(blocked.top()); blocked.pop(); }
@@ -427,9 +432,7 @@ class ServerScheduler {
                     hooks.yield=[&](int n,bool end) {
                         std::lock_guard<std::mutex> guard(mutex_);
                         if (shutdown_ || job->cancel->load()) throw std::runtime_error("read cancelled");
-                        const size_t window=admission_ && admission_->constrained() ? 1 :
-                            std::max<size_t>(1,options_.page_workers/std::max<size_t>(1,active_jobs_));
-                        if (!end && waiting_.empty() && job->outstanding<std::min(window, memory_ ? memory_settings_.value("max_pages_per_file",size_t(2)) : window)) return false;
+                        if (!end && waiting_.empty() && job->outstanding<page_window_locked()) return false;
                         job->resume_page=n;
                         yielded=true;
                         return true;

@@ -1,3 +1,4 @@
+#include "../src/page_spool.hpp"
 #include "../src/resource_gate.hpp"
 #include "../src/admission_aimd.hpp"
 #include "../src/cgroup_memory.hpp"
@@ -80,6 +81,29 @@ void pressure() {
     gate.sample(70,100,0,false,2);
     check(gate.limit()==8 && c.limit()==5,"independent resource recovery");
 }
+void streaming_tables() {
+    TempDir dir;
+    PageSpool spool(dir.path);
+    Document doc;
+    doc.source="mixed";
+    for (int n=1;n<=3;++n) {
+        Region r;
+        r.box.type="table";
+        r.box.reading_order=0;
+        r.box.source_index=n;
+        r.box.bbox={0,0,100,100};
+        r.text="<table><tr><th>H</th></tr><tr><td>"+std::to_string(n)+"</td></tr></table>";
+        doc.pages.push_back(Page{n,100,100,{r}});
+    }
+    for (int n:{2,0,1}) spool.write(doc.pages[n]);
+    Json post={{"cross_page_tables",{{"enabled",true}}}};
+    spool.finish(3,doc.source,post,0,1<<20);
+    postprocess_document(doc,post);
+    std::ifstream in(dir.path/"result.json");
+    check(Json::parse(in)==document_json(doc),"spooled table chain differs from in-memory output");
+    std::ifstream md(dir.path/"result.md");
+    check(std::string(std::istreambuf_iterator<char>(md),{})==document_markdown(doc),"markdown ordering");
+}
 void cgroup() {
     TempDir tmp;
     const auto mount = tmp.path / "memory";
@@ -108,6 +132,7 @@ int main() {
         explore();
         single_slot_replacement();
         pressure();
+        streaming_tables();
         cgroup();
         std::cout << "PASS: throughput exploration, memory pressure, cooldown and cgroup detection\n";
     } catch (const std::exception& e) {

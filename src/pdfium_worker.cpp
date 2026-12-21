@@ -115,7 +115,10 @@ void serve() {
         }
         std::unique_ptr<std::remove_pointer_t<FPDF_BITMAP>, decltype(&FPDFBitmap_Destroy)> bitmap(
             FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGR, data, w*3), FPDFBitmap_Destroy);
-        if (!bitmap) return reply(render_failed);
+        if (!bitmap) {
+            if (request.shared) munmap(data,bytes);
+            return reply(render_failed);
+        }
         FPDF_RenderPageBitmap(bitmap.get(), page.get(), -int(request.x), -int(request.y),
                               request.full_w?request.full_w:w, request.full_h?request.full_h:h, 0,
                               FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER | FPDF_RENDER_LIMITEDIMAGECACHE);
