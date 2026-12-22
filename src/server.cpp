@@ -148,7 +148,10 @@ class ServerScheduler {
         std::vector<MemoryLease> retained;
         Document doc;
     };
+    using LeaseClock = std::chrono::steady_clock;
     struct Job {
+        LeaseClock::time_point deadline{};
+        bool expired = false;
         std::string id;
         fs::path input, output;
         std::string state = "queued", error;
@@ -207,6 +210,12 @@ class ServerScheduler {
     std::condition_variable admission_changed_;
     std::vector<std::thread> threads_;
     std::thread cleanup_thread_;
+    int lease_seconds_ = 0;
+    bool renew_on_poll_ = true, cancel_on_expire_ = true;
+    uint64_t renewed_ = 0, expired_ = 0;
+    std::condition_variable lease_changed_;
+    // One deadline per active job. Repeated polls do not accumulate stale timers.
+    std::set<std::pair<LeaseClock::time_point, std::string>> deadlines_;
     std::deque<std::shared_ptr<Job>> cleanup_queue_;
     bool cleanup_shutdown_ = false;
     uint64_t sequence_ = 0;
@@ -248,6 +257,62 @@ class ServerScheduler {
             changed_.notify_all();
         }
     }
+    void disarm_locked(Job& job) {
+        if (job.deadline == LeaseClock::time_point{}) return;
+        deadlines_.erase({job.deadline, job.id});
+        job.deadline = {};
+    }
+    void arm_locked(Job& job) {
+        disarm_locked(job);
+        job.deadline = LeaseClock::now() + std::chrono::seconds(lease_seconds_);
+        // Compare after insertion: begin() must not be evaluated on the old set.
+        const auto inserted = deadlines_.emplace(job.deadline, job.id).first;
+        if (inserted == deadlines_.begin())
+            lease_changed_.notify_one();
+    }
+    void cancel_locked(const std::shared_ptr<Job>& job, const char* reason) {
+        disarm_locked(*job);
+        job->cancel->store(true, std::memory_order_relaxed);
+        job->state = "cancelling";
+        job->error = reason;
+        job->pages.clear();
+        discard_pages_locked(job);
+        decltype(waiting_) retained;
+        while (!waiting_.empty()) {
+            auto next = waiting_.top(); waiting_.pop();
+            if (next != job) retained.push(std::move(next));
+        }
+        waiting_.swap(retained);
+        finish_cancel_locked(job);
+        changed_.notify_all();
+    }
+    // A poll racing the timer cannot revive an already expired lease.
+    void expire_locked(const std::shared_ptr<Job>& job) {
+        if (job->deadline == LeaseClock::time_point{} || LeaseClock::now() < job->deadline) return;
+        disarm_locked(*job);
+        job->expired = true;
+        ++expired_;
+        if (cancel_on_expire_) cancel_locked(job, "job lease expired");
+    }
+    void lease_worker() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!shutdown_) {
+            if (deadlines_.empty()) {
+                lease_changed_.wait(lock);
+                continue;
+            }
+            const auto deadline = deadlines_.begin()->first;
+            if (deadline > LeaseClock::now()) {
+                lease_changed_.wait_until(lock, deadline);
+                continue;
+            }
+            expire_locked(jobs_.at(deadlines_.begin()->second));
+        }
+    }
+    Json lease_info() const {
+        return {{"timeout_seconds", lease_seconds_}, {"renew_on_poll", renew_on_poll_},
+                {"cancel_on_expire", cancel_on_expire_}};
+    }
     Json status_locked(const Job& j) const {
         Json result = {{"id", j.id}, {"status", j.state}, {"priority", j.priority},
                 {"pages_queued", j.pages_queued}, {"pages_completed", j.pages_completed},
@@ -256,6 +321,13 @@ class ServerScheduler {
                 {"source_bytes", j.uploaded ? j.upload_bytes : 0},
                 {"result_url", "/v1/jobs/" + j.id + "/result"},
                 {"markdown_url", "/v1/jobs/" + j.id + "/result?format=markdown"}};
+        if (lease_seconds_) {
+            auto lease = lease_info();
+            lease["expired"] = j.expired;
+            lease["remaining_ms"] = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                j.deadline - LeaseClock::now()).count());
+            result["job_lease"] = std::move(lease);
+        }
         if (j.memory) result["memory_budget"] = memory_->metrics(j.memory.get());
         return result;
     }
@@ -312,6 +384,7 @@ class ServerScheduler {
 
     void fail_locked(const std::shared_ptr<Job>& job, const std::string& message) {
         if (terminal(job->state) || job->state == "cancelling") return;
+        disarm_locked(*job);
         job->state = "failed";
         job->cancel->store(true, std::memory_order_relaxed);
         ++failed_;
@@ -372,8 +445,10 @@ class ServerScheduler {
             output.retained.clear();
             workspace = {};
             std::lock_guard<std::mutex> guard(mutex_);
+            expire_locked(job);
             job->finalizer_running = false;
             if (job->state == "finalizing") {
+                disarm_locked(*job);
                 job->state = "succeeded";
                 ++succeeded_;
                 --active_jobs_;
@@ -611,6 +686,13 @@ public:
                         fs::perm_options::replace);
         try {
             const auto server = config.value("server", Json::object());
+            const auto lease = server.value("job_lease", Json::object());
+            if (lease.value("enabled", false)) {
+                lease_seconds_ = lease.value("timeout_seconds", 60);
+                renew_on_poll_ = lease.value("renew_on_poll", true);
+                cancel_on_expire_ = lease.value("cancel_on_expire", true);
+                threads_.emplace_back([this] { lease_worker(); });
+            }
             stream_=server.value("stream_results",false);
             fair_=server.value("fair_pages",false);
             const auto settings = server.value("resource_admission",server.value("admission_aimd", Json::object()));
@@ -636,6 +718,7 @@ public:
                 cleanup_shutdown_ = true;
             }
             changed_.notify_all();
+            lease_changed_.notify_one();
             admission_changed_.notify_one();
             if (admission_thread_.joinable()) admission_thread_.join();
             for (auto& thread : threads_) thread.join();
@@ -650,6 +733,7 @@ public:
             for (auto& entry : jobs_) entry.second->cancel->store(true, std::memory_order_relaxed);
         }
         changed_.notify_all();
+        lease_changed_.notify_one();
         admission_changed_.notify_one();
         if (admission_thread_.joinable()) admission_thread_.join();
         for (auto& worker : threads_) worker.join();
@@ -723,8 +807,14 @@ public:
             if (!reservations_.count(id)) throw std::runtime_error("job reservation missing");
             if (!jobs_.emplace(id, job).second) throw std::runtime_error("duplicate job ID");
             job->turn = job->sequence = sequence_++;
-            try { waiting_.push(job); }
-            catch (...) { jobs_.erase(id); throw; }
+            try {
+                if (lease_seconds_) arm_locked(*job);
+                waiting_.push(job);
+            } catch (...) {
+                disarm_locked(*job);
+                jobs_.erase(id);
+                throw;
+            }
             reservations_.erase(id);
             ++active_jobs_;
             ++admitted_;
@@ -738,12 +828,25 @@ public:
             throw std::runtime_error("path is not a regular file inside allowed input root");
         return value;
     }
-    Json status(const std::string& id) {
+    Json accepted(const std::string& id) const {
+        Json value = {{"id", id}, {"status", "queued"}, {"status_url", "/v1/jobs/" + id}};
+        if (lease_seconds_) value["job_lease"] = lease_info();
+        return value;
+    }
+    Json status(const std::string& id, bool heartbeat = false) {
         std::lock_guard<std::mutex> guard(mutex_);
         auto item = jobs_.find(id);
         if (item == jobs_.end()) throw std::out_of_range("job not found");
         if (item->second->deleting) throw std::logic_error("job deletion in progress");
-        return status_locked(*item->second);
+        auto& job = item->second;
+        expire_locked(job);
+        if (heartbeat && job->deadline == LeaseClock::time_point{})
+            throw std::logic_error("no active lease");
+        if (job->deadline != LeaseClock::time_point{} && (heartbeat || renew_on_poll_)) {
+            arm_locked(*job);
+            ++renewed_;
+        }
+        return status_locked(*job);
     }
     Json list(int offset, int limit, const std::string& state) {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -766,19 +869,7 @@ public:
         if (job->deleting) throw std::logic_error("job deletion in progress");
         if (job->state == "cancelled" || job->state == "cancelling") return status_locked(*job);
         if (terminal(job->state)) throw std::logic_error("completed job cannot be cancelled");
-        job->cancel->store(true, std::memory_order_relaxed);
-        job->state = "cancelling";
-        job->error = "cancelled by request";
-        job->pages.clear();
-        discard_pages_locked(job);
-        decltype(waiting_) retained;
-        while (!waiting_.empty()) {
-            auto next = waiting_.top(); waiting_.pop();
-            if (next != job) retained.push(std::move(next));
-        }
-        waiting_.swap(retained);
-        finish_cancel_locked(job);
-        changed_.notify_all();
+        cancel_locked(job, "cancelled by request");
         return status_locked(*job);
     }
     void remove(const std::string& id) {
@@ -813,6 +904,8 @@ public:
     Json metrics() {
         std::lock_guard<std::mutex> guard(mutex_);
         return {{"active_jobs", active_jobs_}, {"reserved_jobs", reservations_.size()},
+                {"job_lease", {{"enabled", lease_seconds_ > 0}, {"active", deadlines_.size()},
+                               {"renewed_total", renewed_}, {"expired_total", expired_}}},
                 {"queued_documents", waiting_.size()}, {"queued_pages", pages_.size()},
                 {"queued_page_bytes", queued_page_bytes_},
                 {"reserved_page_bytes", 0},
@@ -983,8 +1076,7 @@ struct Http {
                     scheduler.submit(request->id, request->spool, request->priority, request->bytes, true);
                     request->submitted = true;
                     return respond(conn, MHD_HTTP_ACCEPTED,
-                        Json{{"id", request->id}, {"status", "queued"},
-                             {"status_url", "/v1/jobs/" + request->id}}.dump());
+                        scheduler.accepted(request->id).dump());
                 }
                 const Json item = Json::parse(request->body);
                 if (!item.is_object()) throw std::runtime_error("job body must be an object");
@@ -995,8 +1087,7 @@ struct Http {
                 scheduler.submit(request->id, source, priority);
                 request->submitted = true;
                 return respond(conn, MHD_HTTP_ACCEPTED,
-                    Json{{"id", request->id}, {"status", "queued"},
-                         {"status_url", "/v1/jobs/" + request->id}}.dump());
+                    scheduler.accepted(request->id).dump());
             } catch (const CapacityError& e) {
                 return capacity_failure(conn, e);
             } catch (const std::exception& e) {
@@ -1045,6 +1136,11 @@ struct Http {
                 return failure(conn, MHD_HTTP_METHOD_NOT_ALLOWED, "unsupported method");
             }
             const std::string subpath = tail.substr(slash);
+            if (subpath == "/renew" && method == "POST") {
+                try { return respond(conn, MHD_HTTP_OK, scheduler.status(id, true).dump()); }
+                catch (const std::out_of_range&) { throw; }
+                catch (const std::logic_error&) { return failure(conn, MHD_HTTP_CONFLICT, "no active lease"); }
+            }
             if (subpath == "/cancel" && method == "POST") {
                 auto state = scheduler.cancel(id);
                 const bool done = state.at("status") == "cancelled";
