@@ -173,6 +173,8 @@ ARM64 离线包在启用服务端构建的工作流通过后包含 `server.sh`�
 
 排查连接重置时，查看 `/v1/metrics.http`：`connections_active` 包含本次查询和空闲长连接，`connections_limit` 仅约束入站连接。比较 `opened_total`、`closed_total` 的增量，并同时检查进程历史最高入站 FD 编号 `peak_accepted_fd` 和系统软上限 `nofile_soft`。各计数独立采样。模型 HTTP 非批处理请求优先复用最近空闲的句柄；连接池在高峰后仍可能保留多个连接。进程 socket 总数还包含下游连接及本地通信，不能用累计任务数直接推断泄漏。
 
+若 HTTP 已不可达，在同一 PID 命名空间执行 `python3 tools/inspect_fds.py <PID> --port 8080`（按实际监听端口修改）。对比空载、运行中、排空后的快照：`free_under_1024` 是低编号空位，`in:` 是服务入口，`to:` 按对端端口分组，`unix` 是本地套接字。采样期间可能有连接变化，未匹配项计入 other_or_changed。
+
 ## 按文件的内存预算
 
 REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任务先返回 202，再由读取线程探测文件和申请阶段配额；申请失败通过任务的 `failed/error` 返回。预算关闭时不限制这些阶段。CLI 和批处理不使用 REST 预算。
