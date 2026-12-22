@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <thread>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <arpa/inet.h>
 #include <cctype>
 #include <iterator>
@@ -978,6 +979,33 @@ struct Request {
 };
 struct Http {
     ServerScheduler& scheduler;
+    std::atomic<uint64_t> opened{0}, closed{0}, active{0};
+    std::atomic<int> peak_fd{-1};
+    static void connection(void* context, MHD_Connection* conn, void**,
+                           MHD_ConnectionNotificationCode code) {
+        auto& http = *static_cast<Http*>(context);
+        if (code == MHD_CONNECTION_NOTIFY_STARTED) {
+            ++http.opened;
+            ++http.active;
+            if (const auto* info = MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CONNECTION_FD)) {
+                int peak = http.peak_fd.load();
+                const int fd = info->connect_fd;
+                while (fd > peak && !http.peak_fd.compare_exchange_weak(peak, fd)) {}
+            }
+        } else if (code == MHD_CONNECTION_NOTIFY_CLOSED) {
+            --http.active;
+            ++http.closed;
+        }
+    }
+    Json transport_metrics() const {
+        Json value = {{"poller", "poll"}, {"connections_active", active.load()},
+                      {"connections_limit", scheduler.options().http_connections},
+                      {"opened_total", opened.load()}, {"closed_total", closed.load()},
+                      {"peak_accepted_fd", peak_fd.load()}};
+        struct rlimit limit{};
+        if (!getrlimit(RLIMIT_NOFILE, &limit)) value["nofile_soft"] = limit.rlim_cur;
+        return value;
+    }
     static MHD_Result handler(void* context, MHD_Connection* conn, const char* url,
                               const char* method, const char*, const char* data,
                               size_t* size, void** cls) {
@@ -1111,8 +1139,11 @@ struct Http {
         }
         if (method == "GET" && url == "/healthz")
             return respond(conn, MHD_HTTP_OK, R"({"status":"ok"})");
-        if (method == "GET" && url == "/v1/metrics")
-            return respond(conn, MHD_HTTP_OK, scheduler.metrics().dump());
+        if (method == "GET" && url == "/v1/metrics") {
+            auto metrics = scheduler.metrics();
+            metrics["http"] = transport_metrics();
+            return respond(conn, MHD_HTTP_OK, metrics.dump());
+        }
         if (method == "GET" && url == "/v1/jobs") {
             try {
                 const auto query_number = [&](const char* key, int fallback, int low, int high) {
@@ -1291,7 +1322,12 @@ int main(int argc, char** argv) {
         fs::create_directories(options.data_dir);
         ServerScheduler scheduler(config, options);
         Http http{scheduler};
-        const auto flags = MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_THREAD_PER_CONNECTION;
+        // select() rejects sockets numbered >= FD_SETSIZE even when very
+        // few HTTP clients are connected. Model handles share this fd table.
+        if (MHD_is_feature_supported(MHD_FEATURE_POLL) != MHD_YES)
+            throw std::runtime_error("libmicrohttpd must support poll for high-numbered sockets");
+        const auto flags = MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_THREAD_PER_CONNECTION |
+                           MHD_USE_POLL | MHD_USE_ERROR_LOG;
         sockaddr_in bind_address{};
         bind_address.sin_family = AF_INET;
         bind_address.sin_port = htons(options.port);
@@ -1301,6 +1337,7 @@ int main(int argc, char** argv) {
             &Http::handler, &http, MHD_OPTION_SOCK_ADDR, &bind_address,
             MHD_OPTION_CONNECTION_TIMEOUT, options.connection_timeout_seconds,
             MHD_OPTION_CONNECTION_LIMIT, options.http_connections,
+            MHD_OPTION_NOTIFY_CONNECTION, &Http::connection, &http,
             MHD_OPTION_NOTIFY_COMPLETED, &Http::completed, &http, MHD_OPTION_END);
         if (!daemon) throw std::runtime_error("could not start HTTP server");
         std::signal(SIGINT, stop_server);
