@@ -1,3 +1,4 @@
+#include "image_cache.hpp"
 #include "document_reader.hpp"
 #include "omniocr/core.hpp"
 #include "omniocr/plugins.hpp"
@@ -55,6 +56,9 @@ std::vector<Json> recognition_stages(const Json& route) {
 struct BudgetedCrop {
     MemoryLease memory; // release after image and its storage are destroyed
     Image image;
+    BudgetedCrop(MemoryLease&& lease, Image&& crop)
+        : memory(std::move(lease)), image(std::move(crop)) {}
+    ~BudgetedCrop() { image_cache().recycle(std::move(image.rgb)); }
 };
 } // namespace
 uint64_t Pipeline::estimated_page_resident_bytes(int width, int height) const {
@@ -270,7 +274,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 }
                 if (action == "recognize") {
                     const auto bytes = crop.rgb.size();
-                    auto recognize = [&, i, stages, owned = std::make_shared<BudgetedCrop>(BudgetedCrop{std::move(crop_budget), std::move(crop)})] {
+                    auto recognize = [&, i, stages, owned = std::make_shared<BudgetedCrop>(std::move(crop_budget), std::move(crop))] {
                         CancellationScope recognition_scope(cancel.get());
                         throw_if_cancelled();
                         if (stop.load()) throw Cancelled();

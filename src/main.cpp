@@ -1,3 +1,4 @@
+#include "allocator.hpp"
 #include "omniocr/core.hpp"
 #include <iostream>
 #include <map>
@@ -5,6 +6,8 @@
 #include <cstdint>
 
 int main(int argc, char** argv) {
+    omniocr::heap::initialize();
+
     try {
         if (argc == 2 && std::string(argv[1]) == "--list-formats") {
             std::cout << omniocr::Json(omniocr::supported_input_extensions()).dump(2) << '\n';

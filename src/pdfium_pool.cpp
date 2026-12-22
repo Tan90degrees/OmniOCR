@@ -1,3 +1,4 @@
+#include "heap_monitor.hpp"
 #include "document_reader.hpp"
 #include "pdfium_protocol.hpp"
 #include <algorithm>
@@ -34,6 +35,8 @@ class Worker {
     pid_t pid_ = -1;
     Clock::time_point deadline_;
 public:
+    std::mutex snapshot_mutex;
+    std::optional<heap::Stats> snapshot;
     int shared_fd=-1;
     unsigned documents = 0;
     bool busy = false;
@@ -46,6 +49,8 @@ public:
         kill(pid_, SIGKILL);
         while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
         documents = 0;
+        std::lock_guard<std::mutex> lock(snapshot_mutex);
+        snapshot.reset();
     }
     void start(Stats& stats) {
         if (fd_ >= 0) {
@@ -129,8 +134,15 @@ public:
     }
     void request(Render r, int timeout) {
         begin(timeout);
+        r.pressure=heap_pressure.load();
         transfer(&r, sizeof(r), true);
         if (status() != ok) throw std::runtime_error("PDFium page rendering failed");
+        if (!r.page) {
+            heap::Stats value;
+            transfer(&value,sizeof(value));
+            std::lock_guard<std::mutex> lock(snapshot_mutex);
+            snapshot=value;
+        }
     }
 };
 
@@ -183,7 +195,16 @@ public:
     }
     Json metrics() {
         std::lock_guard<std::mutex> lock(mutex_);
-        return {{"shared_frames",stats.shared.load()},{"region_renders",stats.regions.load()},
+        Json snapshots=Json::array();
+        for (size_t i=0;i<workers_.size();++i) {
+            auto& worker=workers_[i];
+            std::lock_guard<std::mutex> guard(worker.snapshot_mutex);
+            if (!worker.snapshot) continue;
+            auto value=heap_metrics(*worker.snapshot);
+            value["slot"]=i;
+            snapshots.push_back(std::move(value));
+        }
+        return {{"worker_allocators",std::move(snapshots)},{"shared_frames",stats.shared.load()},{"region_renders",stats.regions.load()},
                 {"adjusted_pages",stats.adjusted.load()},{"yields",stats.yields.load()},{"active", active_}, {"peak_active", peak_}, {"waiting", waiting_.size()},
                 {"starts", stats.starts.load()}, {"discarded", stats.discarded.load()},
                 {"recycled", stats.recycled.load()}, {"pages", stats.pages.load()},
@@ -227,7 +248,7 @@ std::optional<Image> render_region(const fs::path& pdf,const Json& settings,int 
     if (w.status()<n) throw std::runtime_error("cannot reopen PDF for region");
     const auto [x,y,r,b]=rect;
     const int rw=(r-x)*factor,rh=(b-y)*factor;
-    Image image{rw,rh,std::vector<uint8_t>(size_t(rw)*rh*3)};
+    Image image{rw,rh,image_cache().take(size_t(rw)*rh*3)};
     Render request{uint32_t(n),uint32_t(rw),uint32_t(rh),uint32_t(width*factor),
                    uint32_t(height*factor),uint32_t(x*factor),uint32_t(y*factor)};
     if (w.render(request,timeout,image,settings.value("shared_frames",false))) ++stats.shared;
@@ -302,7 +323,7 @@ void read_pdfium(const fs::path& pdf, const Json& settings, const OwnedPageConsu
             const int width = std::clamp(int(std::ceil(x*scale)), 1, edge);
             const int height = std::clamp(int(std::ceil(y*scale)), 1, edge);
             auto lease = hooks.page ? hooks.page(width, height, true, bytes) : MemoryLease{};
-            Image image{width, height, std::vector<uint8_t>(size_t(width)*height*3)};
+            Image image{width, height, image_cache().take(size_t(width)*height*3)};
             const auto start = Clock::now();
             if (w.render({uint32_t(i+1), uint32_t(width), uint32_t(height)},timeout,image,shared))
                 ++stats.shared;

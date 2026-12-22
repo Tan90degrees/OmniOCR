@@ -1,3 +1,5 @@
+#include <chrono>
+#include "allocator.hpp"
 #include "pdfium_protocol.hpp"
 #include <fpdfview.h>
 #include <fpdf_edit.h>
@@ -87,9 +89,17 @@ void serve() {
     for (;;) {
         Render request{};
         transfer(&request, sizeof(request), false);
+        static auto last_purge=std::chrono::steady_clock::time_point{};
+        if (request.pressure && std::chrono::steady_clock::now()-last_purge>=std::chrono::seconds(5)) {
+            omniocr::heap::purge();
+            last_purge=std::chrono::steady_clock::now();
+        }
         if (!request.page) {
             doc.reset();
-            return reply(ok);
+            auto stats=omniocr::heap::snapshot();
+            reply(ok);
+            transfer(&stats,sizeof(stats),true);
+            return;
         }
         auto w = request.width, h = request.height;
         if (request.page > uint32_t(count) || !w || !h || w > max_edge || h > max_edge) std::_Exit(1);
@@ -144,6 +154,8 @@ int main(int argc, char**) {
         const long limit = sysconf(_SC_OPEN_MAX);
         for (long fd = first; fd < limit; ++fd) close(int(fd));
     }
+
+    omniocr::heap::initialize();
     FPDF_InitLibrary();
     for (;;) serve();
 }

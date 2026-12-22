@@ -88,6 +88,14 @@ def run(cli, api, root):
             assert result['status'] == 'succeeded', result
 
         success()
+        stats = request(base, '/v1/metrics')[1]
+        main_heap = stats['allocator']
+        worker_heap, = stats['pdfium']['worker_allocators']
+        assert main_heap['name'] == worker_heap['name']
+        if main_heap['name'] == 'jemalloc':
+            for policy, arenas in [(main_heap, 32), (worker_heap, 2)]:
+                assert policy['arenas'] == arenas and policy['background_thread'], policy
+                assert policy['stats_available'] and not policy['control_errors_total'], policy
         worker, = children(pid)
         success()
         assert children(pid) == {worker} and metrics()['starts'] == 1
