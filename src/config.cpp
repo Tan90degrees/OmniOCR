@@ -1,3 +1,4 @@
+#include "endpoint_concurrency.hpp"
 #include "omniocr/core.hpp"
 #include "admission_aimd.hpp"
 #include "resource_gate.hpp"
@@ -45,6 +46,19 @@ void bounded(const Json& j, const char* key, uint64_t low, uint64_t high) {
     else require(value.get<int64_t>() >= 0 && uint64_t(value.get<int64_t>()) >= low &&
                  uint64_t(value.get<int64_t>()) <= high, std::string(key) + " out of range");
 }
+void validate_aimd(const Json& a) {
+    require(a.is_object(), "inference_aimd must be an object");
+    for (const auto& [key,v] : a.items()) {
+        if (key=="enabled") require(v.is_boolean(), "invalid inference_aimd.enabled");
+        else if (key=="backoff_ratio" || key=="min_throughput_gain")
+            require(v.is_number(), "invalid inference_aimd ratio");
+        else if (key=="window_ms" || key=="cooldown_ms" || key=="settle_ms" || key=="reprobe_ms")
+            bounded(a,key.c_str(),key=="settle_ms"?0:1,3600000);
+        else if (key=="additive_step" || key=="min_samples" || key=="min_concurrency" ||
+                 key=="initial_concurrency" || key=="max_concurrency") bounded(a,key.c_str(),1,100000);
+        else require(false,"unknown inference_aimd option: "+key);
+    }
+}
 }
 void validate_config(const Json& c) {
     if (c.is_object() && c.contains("version") && c.at("version") == 2) {
@@ -56,7 +70,20 @@ void validate_config(const Json& c) {
             c.at("version").get<int64_t>() == 1, "version must be 1");
     const auto& models = c.at("models");
     require(models.is_object() && !models.empty(), "models must be a nonempty object");
-    for (const auto& [id, m] : models.items()) {
+    const auto settings=c.value("endpoint_concurrency",Json::object());
+    EndpointRules rules(settings);
+    if (settings.value("enabled",false)) {
+        for (const auto& group:settings.at("groups")) if (group.contains("inference_aimd")) {
+            const auto& a=group.at("inference_aimd");
+            validate_aimd(a);
+            (void)InferenceAimd::Settings(a,group.at("max_concurrent_requests").get<size_t>());
+        }
+    }
+    for (const auto& [id, original] : models.items()) {
+        const auto name=rules.group(original);
+        Json effective;
+        if (!name.empty()) effective=EndpointRules::override_model(original,settings.at("groups").at(name));
+        const auto& m=name.empty()?original:effective;
         require(!id.empty(), "empty model ID");
         bounded(m, "memory_workspace_bytes", 0, 1ULL << 40);
         positive(m, "instances", 1, 128);
@@ -130,17 +157,7 @@ void validate_config(const Json& c) {
         }
         if (m.contains("inference_aimd")) {
             const auto& a = m.at("inference_aimd");
-            require(a.is_object(), "inference_aimd must be an object");
-            for (const auto& [key,v] : a.items()) {
-                if (key=="enabled") require(v.is_boolean(), "invalid inference_aimd.enabled");
-                else if (key=="backoff_ratio" || key=="min_throughput_gain")
-                    require(v.is_number(), "invalid inference_aimd ratio");
-                else if (key=="window_ms" || key=="cooldown_ms" || key=="settle_ms" || key=="reprobe_ms")
-                    bounded(a,key.c_str(),key=="settle_ms"?0:1,3600000);
-                else if (key=="additive_step" || key=="min_samples" || key=="min_concurrency" ||
-                         key=="initial_concurrency" || key=="max_concurrency") bounded(a,key.c_str(),1,100000);
-                else require(false,"unknown inference_aimd option: "+key);
-            }
+            validate_aimd(a);
             auto cap=m.value("max_concurrent_requests",m.value("instances",1));
             auto visual=m.value("vllm_visual_scheduler",Json::object());
             if (visual.value("enabled",false)) cap=std::min(cap,visual.value("max_num_seqs",cap));

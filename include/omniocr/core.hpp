@@ -88,7 +88,8 @@ std::unique_ptr<Model> make_model(const Json&, size_t instance);
 // Registry owns one bounded pool per model ID. Calls using the same ID share it.
 class ModelRegistry {
 public:
-    explicit ModelRegistry(const Json& models, ModelFactory factory = make_model);
+    explicit ModelRegistry(const Json& models, ModelFactory factory = make_model,
+                           const Json& endpoints = Json::object());
     ~ModelRegistry();
     ModelRegistry(const ModelRegistry&) = delete;
     ModelRegistry& operator=(const ModelRegistry&) = delete;
@@ -97,6 +98,7 @@ public:
     Json infer(const std::string& id, const Image&, const std::string& prompt,
                std::array<int, 2>* actual_size = nullptr, std::optional<double> score = std::nullopt);
     Json scheduler_metrics();
+    Json endpoint_metrics();
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -157,6 +159,7 @@ public:
     // Returned entries match the original job ordering; page numbers remain ascending.
     std::vector<BatchResult> run_batch(const std::vector<BatchJob>& jobs,
                                        BatchOptions options = {});
+    Json endpoint_metrics() { return models_->endpoint_metrics(); }
     Json model_metrics() { return models_->scheduler_metrics(); }
     Json recognition_metrics();
 private:

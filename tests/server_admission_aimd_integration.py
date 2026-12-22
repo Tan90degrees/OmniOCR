@@ -62,6 +62,7 @@ def run(binary):
             'endpoint': f'http://127.0.0.1:{backend.server_port}/ocr'}
         try:
             verify_growth(binary, root, config, raster)
+            verify_shared(binary, root, config, raster)
         finally:
             backend.shutdown()
             backend.server_close()
@@ -96,6 +97,32 @@ def verify_growth(binary, root, config, raster):
             for run in runs:
                 run.result()
         assert request(base, '/v1/metrics')[1]['resource_admission']['limit'] == 8
+
+
+def verify_shared(binary, root, config, raster):
+    # A scalar endpoint with two differently routed clients. Individual AIMD
+    # and physical slot limits would both cap the first client at one.
+    ocr = config['models']['ocr']
+    ocr.update(instances=1, max_concurrent_requests=1)
+    config['models']['other'] = dict(ocr, instances=4, max_concurrent_requests=4)
+    config['routes']['title'] = {'model': 'other'}
+    config['execution'] = {'box_workers': 6}
+    boxes = config['models']['layout']['response']['boxes']
+    boxes.extend([dict(boxes[0]), dict(boxes[0], type='title')])
+    config['endpoint_concurrency'] = {'enabled': True, 'groups': {'shared': {
+        'endpoints': [ocr['endpoint']], 'max_concurrent_requests': 2}}}
+    with server(binary, root, config) as base:
+        with OCRHandler.lock:
+            OCRHandler.peak = 0
+        result = finished(base, submit(base, raster))
+        assert result['status'] == 'succeeded', result
+        stats = request(base, '/v1/metrics')[1]
+        shared = stats['endpoints']['shared']
+        assert shared['completed_total'] == 3 and shared['inflight'] == 0, shared
+        assert shared['peak_inflight'] == OCRHandler.peak == 2, shared
+        for model in ('ocr', 'other'):
+            assert stats['models'][model]['endpoint_group'] == 'shared'
+            assert not stats['models'][model]['inference_aimd']['enabled']
 
 
 if __name__ == '__main__':

@@ -1,3 +1,4 @@
+#include "endpoint_concurrency.hpp"
 #include "admission_aimd.hpp"
 #include "memory_budget.hpp"
 #include "omniocr/core.hpp"
@@ -30,6 +31,8 @@ struct ModelRegistry::Impl {
             std::promise<Json> answer;
             bool started = false; // protected by mutex
         };
+        std::string endpoint_group;
+        EndpointGate* endpoint=nullptr;
         std::vector<std::unique_ptr<Model>> models;
         struct Slot { int batch_size, max_wait_ms; };
         std::vector<Slot> slots;
@@ -509,7 +512,7 @@ struct ModelRegistry::Impl {
         }
         Json metrics() {
             std::lock_guard<std::mutex> guard(mutex);
-            return {{"strategy", aimd ? "inference_aimd" : adaptive ? "adaptive" : visual_scheduler ? "visual_bucket" : "fixed"},
+            return {{"endpoint_group",endpoint_group},{"strategy", endpoint ? "endpoint" : aimd ? "inference_aimd" : adaptive ? "adaptive" : visual_scheduler ? "visual_bucket" : "fixed"},
                     {"concurrency_limit", ceiling()},
                     {"inference_aimd", aimd ? aimd->metrics() : Json{{"enabled",false}}},
                     {"response_limit_bytes", response_bytes},{"response_peak_bytes",response_peak},
@@ -601,9 +604,11 @@ struct ModelRegistry::Impl {
                     std::vector<Model::BatchInput> inputs;
                     inputs.reserve(batch.size());
                     for (const auto& request : batch) inputs.push_back(request->input);
-                    responses = profile.batch_size == 1
+                    auto invoke = [&] { return profile.batch_size == 1
                         ? std::vector<Json>{models[index]->infer_scored(*inputs[0].image, inputs[0].prompt, inputs[0].score)}
-                        : models[index]->infer_batch(inputs);
+                        : models[index]->infer_batch(inputs); };
+                    const auto deadline=batch.front()->queued_at+std::chrono::milliseconds(timeout_ms);
+                    responses=endpoint ? endpoint->run(deadline,invoke) : invoke();
                     if (responses.size() != batch.size())
                         throw std::runtime_error("batch model returned an incorrect number of results");
                 } catch (const HttpStatusError& e) {
@@ -787,7 +792,8 @@ struct ModelRegistry::Impl {
             if (!adaptive) {
                 try {
                     throw_if_cancelled();
-                    auto response = models[index]->infer_scored(*input, prompt, score);
+                    auto invoke = [&] { return models[index]->infer_scored(*input, prompt, score); };
+                    auto response = endpoint ? endpoint->run(deadline,invoke) : invoke();
                     throw_if_cancelled();
                     lease.work = normalized_work(*input, prompt);
                     const auto output = models[index]->last_completion_tokens();
@@ -840,11 +846,25 @@ struct ModelRegistry::Impl {
                 workers.emplace_back([this, i] { batch_worker(i); });
         }
     };
+    // Gates outlive the pools and their batch workers.
+    std::map<std::string,std::unique_ptr<EndpointGate>> endpoints;
     std::map<std::string, std::unique_ptr<Pool>> pools;
 };
-ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory) : impl_(std::make_unique<Impl>()) {
-    for (const auto& [id, config] : models.items()) {
+ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory, const Json& settings)
+    : impl_(std::make_unique<Impl>()) {
+    EndpointRules rules(settings);
+    for (const auto& [id, original] : models.items()) {
         auto pool = std::make_unique<Impl::Pool>();
+        pool->endpoint_group=rules.group(original);
+        Json effective;
+        if (!pool->endpoint_group.empty()) {
+            const auto& group=settings.at("groups").at(pool->endpoint_group);
+            auto& gate=impl_->endpoints[pool->endpoint_group];
+            if (!gate) gate=std::make_unique<EndpointGate>(group);
+            pool->endpoint=gate.get();
+            effective=EndpointRules::override_model(original,group);
+        }
+        const auto& config=pool->endpoint?effective:original;
         const auto backend = config.value("backend", std::string{});
         pool->fixed_workspace = config.value("memory_workspace_bytes", uint64_t(0));
         if (backend == "vllm" || backend == "http_json" || backend == "http_multipart") {
@@ -1072,6 +1092,11 @@ Json ModelRegistry::infer(const std::string& id, const Image& image, const std::
     auto it = impl_->pools.find(id);
     if (it == impl_->pools.end()) throw std::runtime_error("unknown model: " + id);
     return it->second->infer(image, prompt, actual_size, score);
+}
+Json ModelRegistry::endpoint_metrics() {
+    Json result=Json::object();
+    for (const auto& [name,gate]:impl_->endpoints) result[name]=gate->metrics();
+    return result;
 }
 Json ModelRegistry::scheduler_metrics() {
     Json result = Json::object();
