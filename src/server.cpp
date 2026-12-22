@@ -827,6 +827,7 @@ public:
                 {"memory_budget", memory_ ? memory_->metrics() : Json{{"enabled", false}}},
                 {"pdfium", pdfium_metrics()},
                 {"models", pipeline_.model_metrics()},
+                {"endpoints", pipeline_.endpoint_metrics()},
                 {"recognition", pipeline_.recognition_metrics()}};
     }
     fs::path result_file(const std::string& id, const std::string& format) {

@@ -1,0 +1,95 @@
+#include "omniocr/core.hpp"
+#include "../src/backends/http_client.hpp"
+#include <chrono>
+#include <condition_variable>
+#include <iostream>
+#include <thread>
+
+using namespace omniocr;
+using namespace std::chrono_literals;
+namespace {
+void check(bool ok,const char* msg) { if (!ok) throw std::runtime_error(msg); }
+struct Backend {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool blocked=true;
+    int active=0,peak=0;
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        blocked=false;
+        ready.notify_all();
+    }
+};
+struct Client : Model {
+    Backend& state;
+    explicit Client(Backend& s):state(s) {}
+    Json infer(const Image&,const std::string& prompt) override {
+        if (prompt=="overload") throw HttpStatusError(429);
+        std::unique_lock<std::mutex> lock(state.mutex);
+        state.peak=std::max(state.peak,++state.active);
+        state.ready.notify_all();
+        state.ready.wait_for(lock,3s,[&]{return !state.blocked;});
+        --state.active;
+        return {{"text",prompt}};
+    }
+    bool supports_batch() const override { return true; }
+    std::vector<Json> infer_batch(const std::vector<BatchInput>& inputs) override {
+        return std::vector<Json>(inputs.size(),infer(*inputs.front().image,"batch"));
+    }
+};
+void test() {
+    Backend backend;
+    auto factory=[&](const Json&,size_t){ return std::make_unique<Client>(backend); };
+    const std::string url="http://service/ocr";
+    Json rule={{"endpoints",Json::array({url})},{"max_concurrent_requests",2}};
+    Json settings={{"enabled",false},{"groups",{{"shared",rule}}}};
+    Json model={{"backend","http_json"},{"endpoint",url},{"max_concurrent_requests",1},
+                {"inference_aimd",{{"enabled",true},{"initial_concurrency",1}}}};
+    Json models={{"a",model},{"b",model},{"c",model}};
+    models["c"]["endpoint"]="http://service/other";
+    ModelRegistry off(models,factory,settings);
+    check(off.endpoint_metrics().empty() && off.scheduler_metrics()["a"]["concurrency_limit"]==1,
+          "disabled rule changed model behavior");
+    settings["enabled"]=true;
+    models["b"]["max_concurrent_requests"]=8;
+    models["b"]["batch_size"]=2;
+    models["b"]["batch_endpoint"]="http://service/batch";
+    models["b"].erase("inference_aimd");
+    ModelRegistry registry(models,factory,settings);
+    auto stats=registry.scheduler_metrics();
+    check(stats["a"]["max_concurrency"]==2 && stats["b"]["max_concurrency"]==2 &&
+          stats["c"]["strategy"]=="inference_aimd","override or isolation failed");
+    Image image{1,1,{0,0,0}};
+    auto submit=[&](std::string id) {
+        return std::async(std::launch::async,[&,id]{return registry.infer(id,image,id);});
+    };
+    auto a=submit("a"), second=submit("a");
+    {
+        std::unique_lock<std::mutex> lock(backend.mutex);
+        check(backend.ready.wait_for(lock,2s,[&]{return backend.active==2;}),
+              "model could not borrow the entire endpoint");
+    }
+    auto b=submit("b");
+    const auto deadline=std::chrono::steady_clock::now()+1s;
+    while (registry.endpoint_metrics()["shared"]["queued"]!=1 &&
+           std::chrono::steady_clock::now()<deadline) std::this_thread::sleep_for(5ms);
+    check(registry.endpoint_metrics()["shared"]["queued"]==1,"batch escaped the shared limit");
+    backend.release();
+    check(a.get()["text"]=="a" && second.get()["text"]=="a" && b.get()["text"]=="batch",
+          "misrouted shared response");
+    auto group=registry.endpoint_metrics()["shared"];
+    check(backend.peak==2 && group["completed_total"]==3 && group["inflight"]==0,
+          "endpoint oversubscribed or leaked");
+    settings["groups"]["shared"]["inference_aimd"]={{"enabled",true},{"initial_concurrency",2}};
+    ModelRegistry adaptive(models,factory,settings);
+    try { adaptive.infer("a",image,"overload"); } catch (const HttpStatusError&) {}
+    adaptive.infer("b",image,"ok");
+    group=adaptive.endpoint_metrics()["shared"];
+    check(group["concurrency_limit"]==1 && group["inference_aimd"]["overloads_total"]==1 &&
+          group["completed_total"]==2 && group["failed_total"]==1,"shared AIMD feedback failed");
+}
+}
+int main() {
+    try { test(); }
+    catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
+}

@@ -78,7 +78,8 @@ Pipeline::Pipeline(Json config, ModelFactory factory) : config_(normalize_config
     if (config_.contains("routes")) for (const auto& [type, route] : config_.at("routes").items())
         if (route.value("action", "recognize") == "recognize")
             recognition_stages_.emplace(type, recognition_stages(route));
-    models_ = std::make_unique<ModelRegistry>(config_.at("models"), std::move(factory));
+    models_ = std::make_unique<ModelRegistry>(config_.at("models"), std::move(factory),
+        config_.value("endpoint_concurrency",Json::object()));
     const auto settings = config_.value("execution", Json::object())
         .value("async_recognition", Json::object());
     if (settings.value("enabled", false))

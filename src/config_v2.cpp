@@ -14,6 +14,7 @@ Json normalize_config(const Json& config) {
         !bindings.is_object() || bindings.empty() || !pipeline.is_object())
         throw std::runtime_error("config v2 needs nonempty executors, models and pipeline");
     Json normalized={{"version",1},{"models",Json::object()}};
+    if (config.contains("endpoint_concurrency")) normalized["endpoint_concurrency"]=config.at("endpoint_concurrency");
     if (config.contains("plugins")) normalized["plugins"]=config.at("plugins");
     if (config.contains("execution")) normalized["execution"]=config.at("execution");
     if (config.contains("server")) normalized["server"]=config.at("server");

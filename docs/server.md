@@ -221,6 +221,43 @@ shared_frames 使用匿名 memfd，主进程读入自有 RGB，创建失败回�
 对小字、表格、公式在空闲 Worker 上尝试 2 倍局部渲染，忙时复用原图，保持页面坐标。
 吞吐和质量需要分别测量。pdfium 指标含 shared_frames、adjusted_pages、region_renders、yields。
 
+## 按 endpoint 共享推理并发
+
+在 v1 或 v2 配置顶层增加以下字段。省略或设置 `enabled: false` 时仍按模型独立调度。
+
+```json
+{
+  "endpoint_concurrency": {
+    "enabled": true,
+    "groups": {
+      "paddle": {
+        "endpoints": ["http://127.0.0.1:18079/v1/chat/completions"],
+        "max_concurrent_requests": 128,
+        "inference_aimd": {
+          "enabled": true, "initial_concurrency": 16, "min_concurrency": 2,
+          "window_ms": 2000, "min_samples": 8, "additive_step": 4
+        }
+      }
+    }
+  }
+}
+```
+
+- 按 HTTP 模型（v2 为 executor）的 endpoint 或 batch_endpoint 完整字符串匹配，含路径、查询参数及末尾斜杠。
+  命中任一地址，整个模型进入该组，标量与原生批量请求都受控。可在同一数组列出多个别名；
+  同一 URL 不能重复配置，单个模型不能跨组。未匹配的模型保持独立。
+- 组配置**替换**模型 max_concurrent_requests、inference_aimd 和旧 adaptive_concurrency。
+  不写组内 inference_aimd 即固定并发。每组上限 1～128，一个模型可以用满全部名额，
+  多模型按先到先得共享。比如两个模型原来各限 1、64，组限 32 后任一模型均可占 32，两者总和也最多 32。
+  每模型独立创建足够的客户端槽位，instance_overrides 仅应用到有效槽位，后续槽位沿用默认批量配置。
+- 一次原生批量调用占一个名额。各模型的预处理、插件、响应解析、队列深度、申请超时及
+  视觉调度的 max_num_seqs 等协议约束保留。共享等待沿用本次 acquire_timeout_ms 的剩余时间。
+  组 AIMD 只接收组内调用结果，不读取入口 CPU 或内存信号。
+- 共享范围是一个 ModelRegistry（REST 单进程），不同 Pod 不共享。查看 /v1/metrics 的
+  endpoints.paddle 下的 concurrency_limit、inflight、peak_inflight、queued、acquisition_timeout_total
+  和 inference_aimd。models.<id>.endpoint_group 标识归属；模型 inflight 含等待组名额的任务，
+  不要把各模型的并发槽位相加作为出口并发。
+
 ## 输入格式
 
 路径提交与二进制上传共用 [输入格式注册表](input-formats.md)，支持 PDF、扫描/拍摄图片（含多页 TIFF）、DOC/DOCX、PPT/PPTX、XLS/XLSX、RTF、ODT/ODS/ODP、EPUB、OFD、HTML/HTM、CSV。扩展名大小写不敏感。
