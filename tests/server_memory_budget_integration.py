@@ -18,7 +18,7 @@ from server_integration import finished, ready, request
 
 
 @contextmanager
-def server(binary, root, config, *, with_pid=False):
+def server(binary, root, config, *, with_pid=False, pass_fds=()):
     with tempfile.TemporaryDirectory(dir=root) as folder:
         state = Path(folder)
         (state / 'config.json').write_text(json.dumps(config))
@@ -29,7 +29,7 @@ def server(binary, root, config, *, with_pid=False):
         cmd = [binary, '--config', str(state / 'config.json'), '--data-dir', str(state / 'data'),
                '--allowed-input-root', str(root), '--port', str(port)]
         with open(state / 'log', 'w+') as log:
-            proc = subprocess.Popen(cmd, stdout=log, stderr=log)
+            proc = subprocess.Popen(cmd, stdout=log, stderr=log, pass_fds=pass_fds)
             try:
                 ready(base, proc)
                 yield (base, proc.pid) if with_pid else base

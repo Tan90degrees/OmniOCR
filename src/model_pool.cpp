@@ -764,7 +764,10 @@ struct ModelRegistry::Impl {
                 size_t work = 0;
                 ~Lease() {
                     { std::lock_guard<std::mutex> guard(pool.mutex);
-                      pool.available.push_back(index);
+                      // Reuse a warm HTTP connection before opening a cold slot.
+                      // This changes handle selection, never the waiter queue.
+                      if (pool.workspace == Workspace::Http) pool.available.push_front(index);
+                      else pool.available.push_back(index);
                       if (!pool.adaptive) {
                           --pool.inflight;
                           if (pool.aimd) {

@@ -163,13 +163,17 @@ PDF 渲染由[独立进程池](input-formats.md#pdfium-进程池)执行。高并
 
 `execution.document_workers`（默认 2）控制同时进行文件读取、PDF 渲染、Office 转换的文档数，按待处理文件优先级领取任务；`execution.max_queued_pages`（默认 2）约束就绪页面队列；`server.max_queued_page_bytes`（默认 256 MiB）约束队列中的 RGB 字节，超过单页限制的渲染页使所属任务失败。读取线程将页面所有权移交给队列，避免整页拷贝；为兼容现有采集端，`reserved_page_bytes` 字段仍返回 0。`execution.page_workers`（默认取 `execution.workers`，否则 4）限制同时在处理的页面数；`execution.box_workers`（默认 1，范围 1–128）是**所有页面共享**的 BOX 工作线程数，设置为大于 1 时单页多个 BOX 能同时识别，不会为每页再创建一套 BOX 线程。每页最多向全局池提交 `min(BOX 数, box_workers)` 个任务；布局仍先在页面线程完成。各模型还受自己的 `max_concurrent_requests`（默认 `instances`）限制。高优先级文件的**已就绪页面**优先取得空闲页面线程；BOX 池的排队不继承文件优先级。每个文件按页号和 BOX 原顺序汇总结果，文件失败不会中断其他任务；断开 HTTP 连接不取消已提交任务。
 
-旧的 `max_queued_page_bytes` 只控制就绪队列，不包含正在转换的子进程、读取线程当前页、正在推理的页面、BOX 裁剪图像和结果缓冲。需结合 `document-workers`、`page-workers`、`box-workers`、`document.max_pixels` 和容器内存预算设置，不能将该值直接当作进程 RSS 上限。HTTP 当前使用每连接一个服务线程，`server.http_connections` 默认 128、可配 16–1024；提高该值会增加线程/FD 占用。`server.connection_timeout_seconds` 默认 30、范围 1–3600；`server.max_result_bytes` 默认 64 MiB（JSON/Markdown），`server.max_asset_bytes` 默认 128 MiB（PNG），两者范围 1 字节至 1 TiB。应在活跃任务上限之外留出状态轮询和结果下载连接。
+旧的 `max_queued_page_bytes` 只控制就绪队列，不包含正在转换的子进程、读取线程当前页、正在推理的页面、BOX 裁剪图像和结果缓冲。需结合 `document-workers`、`page-workers`、`box-workers`、`document.max_pixels` 和容器内存预算设置，不能将该值直接当作进程 RSS 上限。HTTP 使用 libmicrohttpd 的 poll 模式和每连接一个服务线程，支持编号超过 1023 的描述符，要求 libmicrohttpd 启用 poll 支持，`server.http_connections` 默认 128、可配 16–1024；提高该值会增加线程/FD 占用。`server.connection_timeout_seconds` 默认 30、范围 1–3600；`server.max_result_bytes` 默认 64 MiB（JSON/Markdown），`server.max_asset_bytes` 默认 128 MiB（PNG），两者范围 1 字节至 1 TiB。应在活跃任务上限之外留出状态轮询和结果下载连接。
 
 可在[模型池配置](configuration.md#模型池)里为每个模型设置 `batch_size` 和 `max_batch_wait_ms`。相同模型 ID 的跨文件、跨页 BOX 可共同组成一次原生批量推理；`max_concurrent_requests` 是同时运行的批次数上限。单页多 BOX + 单套 vLLM 服务可用 `instances: 1, max_concurrent_requests: 8`，并在配置中设置 `execution.page_workers: 4`、`box_workers: 8`、`document_workers: 4`；即使仅有 1 页在 OCR 阶段，也能向后端发出最多 8 个 BOX 请求。vLLM 的客户端 `batch_size` 保持 1，具体并行度取决于 BOX 数和服务端容量。等待组批的页面仍计入 `page-workers` 并持有裁剪图像，不能只按已就绪页队列的字节上限估算进程内存。
 
 本版单进程的任务状态仅在内存中，上传文件与成功输出保留在 data-dir 中直至显式删除；服务重启不会自动恢复旧任务，`max-jobs` 是进程生命周期内累计接受的任务上限，即使删除任务也不会重置。尚不支持运行中更改优先级、持久化队列、跨节点/多租户调度或幂等键。模型初始化在服务启动时进行。
 
 ARM64 离线包在启用服务端构建的工作流通过后包含 `server.sh`，但不包含 CANN、NPU 驱动、模型权重或 vLLM 服务。310P3 + DocLayout + OvisOCR2 的服务器实机并发、长稳尚未验收；此前的 [ACL 退出 SIGSEGV 记录](https://github.com/Tan90degrees/OmniOCR/issues/2) 在用户最新测试中未再复现。
+
+排查连接重置时，查看 `/v1/metrics.http`：`connections_active` 包含本次查询和空闲长连接，`connections_limit` 仅约束入站连接。比较 `opened_total`、`closed_total` 的增量，并同时检查进程历史最高入站 FD 编号 `peak_accepted_fd` 和系统软上限 `nofile_soft`。各计数独立采样。模型 HTTP 非批处理请求优先复用最近空闲的句柄；连接池在高峰后仍可能保留多个连接。进程 socket 总数还包含下游连接及本地通信，不能用累计任务数直接推断泄漏。
+
+若 HTTP 已不可达，在同一 PID 命名空间执行 `python3 tools/inspect_fds.py <PID> --port 8080`（按实际监听端口修改）。对比空载、运行中、排空后的快照：`free_under_1024` 是低编号空位，`in:` 是服务入口，`to:` 按对端端口分组，`unix` 是本地套接字。采样期间可能有连接变化，未匹配项计入 other_or_changed。
 
 ## 按文件的内存预算
 
