@@ -555,7 +555,7 @@ void validate_config(const Json& c) {
         require(std::set<std::string>{"data_dir", "allowed_input_root", "host", "port", "api_key_env",
                                       "max_upload_bytes", "max_jobs", "max_active_jobs",
                                       "max_inflight_upload_bytes", "max_queued_page_bytes", "http_connections",
-                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd", "resource_admission", "stream_results", "fair_pages", "job_lease"}.count(key),
+                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd", "resource_admission", "stream_results", "fair_pages", "job_lease", "allocator"}.count(key),
                 "unknown server setting: " + key);
     for (const auto* key : {"data_dir", "allowed_input_root", "api_key_env"})
         if (server.contains(key)) require(server.at(key).is_string() &&
@@ -573,6 +573,20 @@ void validate_config(const Json& c) {
     bounded(server, "connection_timeout_seconds", 1, 3600);
     bounded(server, "max_result_bytes", 1, 1ULL << 40);
     bounded(server, "max_asset_bytes", 1, 1ULL << 40);
+    if (server.contains("allocator")) {
+        const auto& a=server.at("allocator");
+        require(a.is_object(),"server.allocator must be an object");
+        for (const auto& [key,v]:a.items()) {
+            if (key=="image_cache_bytes") bounded(a,"image_cache_bytes",0,1ULL<<40);
+            else if (key=="dynamic_reclaim") require(v.is_boolean(),"invalid dynamic_reclaim");
+            else if (key=="high_ratio" || key=="critical_ratio" || key=="recover_ratio")
+                require(v.is_number(),"invalid allocator ratio");
+            else require(false,"unknown allocator option: "+key);
+        }
+        const double high=a.value("high_ratio",.80), recover=a.value("recover_ratio",.70);
+        const double critical=a.value("critical_ratio",.90);
+        require(0<recover && recover<high && high<critical && critical<=1,"invalid allocator watermarks");
+    }
     if (server.contains("job_lease")) {
         const auto& lease = server.at("job_lease");
         require(lease.is_object(), "server.job_lease must be an object");

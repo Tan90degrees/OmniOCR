@@ -66,7 +66,7 @@ flowchart TD
 git clone https://github.com/Tan90degrees/OmniOCR.git
 cd OmniOCR
 sudo apt-get update
-sudo apt-get install -y g++ cmake git libcurl4-openssl-dev libtiff-dev nlohmann-json3-dev
+sudo apt-get install -y g++ cmake git libjemalloc-dev libcurl4-openssl-dev libtiff-dev nlohmann-json3-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure
@@ -81,6 +81,8 @@ ctest --test-dir build --output-on-failure
 输出为 `out/demo/result.md`、`out/demo/result.json` 和按配置生成的 `assets/`。**demo 使用 Mock，输出包含 `[MOCK]`，用于验证流程，不执行真实 OCR。** 输出目录必须不存在或为空；重复运行请换新目录。
 
 要处理 PDF/Office，先按 [输入格式说明](docs/input-formats.md) 安装转换器。完整构建选项、离线依赖、CLI 用法和 REST 演示见 [快速上手](docs/getting-started.md)；x64 / ARM64 原生构建与各自离线包见 [双架构离线包说明](packaging/README.md)。
+
+默认构建优先使用 jemalloc，缺少开发包时回退到系统分配器。可在 CMake 配置时用 `-DOMNIOCR_ALLOCATOR=jemalloc` 强制启用，或用 `-DOMNIOCR_ALLOCATOR=system` 构建无 jemalloc 依赖的版本。参见 [内存回收与指标](docs/server.md#分配器与图像缓存)。
 
 ## 异步服务与客户端
 

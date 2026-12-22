@@ -1,3 +1,5 @@
+#include "heap_monitor.hpp"
+#include "allocator.hpp"
 #include "page_spool.hpp"
 #include "omniocr/core.hpp"
 #include "box_pool.hpp"
@@ -185,6 +187,7 @@ class ServerScheduler {
         MemoryLease memory;
         Image image;
     };
+    HeapMonitor heap_monitor_;
     Pipeline pipeline_;
     Json document_settings_;
     Json postprocess_settings_;
@@ -631,6 +634,7 @@ class ServerScheduler {
                     page={};
                     retained={};
                 }
+                image_cache().recycle(std::move(work.image.rgb));
                 work.image = {};
                 work.memory = {};
                 FinishedDocument done;
@@ -674,7 +678,8 @@ class ServerScheduler {
     }
 public:
     explicit ServerScheduler(Json config, Options options)
-        : pipeline_(config), document_settings_(config.value("document", Json::object())),
+        : heap_monitor_(config.value("server",Json::object()).value("allocator",Json::object())),
+          pipeline_(config), document_settings_(config.value("document", Json::object())),
           postprocess_settings_(config.value("postprocess",Json::object())),
           schema_version_(config.value("output",Json::object()).value("schema_version",0)),
           options_(std::move(options)),
@@ -696,6 +701,15 @@ public:
             stream_=server.value("stream_results",false);
             fair_=server.value("fair_pages",false);
             const auto settings = server.value("resource_admission",server.value("admission_aimd", Json::object()));
+            threads_.emplace_back([this, cgroup=CgroupMemory(settings.value("cgroup_memory_path",std::string{}))] {
+                std::unique_lock<std::mutex> lock(mutex_);
+                while (!shutdown_) {
+                    lock.unlock();
+                    heap_monitor_.sample(cgroup.sample());
+                    lock.lock();
+                    admission_changed_.wait_for(lock,std::chrono::seconds(1),[&]{return shutdown_;});
+                }
+            });
             if (settings.value("enabled",false)) {
                 const auto dir=settings.value("cgroup_memory_path", std::string{});
                 CgroupMemory cgroup(dir);
@@ -719,7 +733,7 @@ public:
             }
             changed_.notify_all();
             lease_changed_.notify_one();
-            admission_changed_.notify_one();
+            admission_changed_.notify_all();
             if (admission_thread_.joinable()) admission_thread_.join();
             for (auto& thread : threads_) thread.join();
             if (cleanup_thread_.joinable()) cleanup_thread_.join();
@@ -734,7 +748,7 @@ public:
         }
         changed_.notify_all();
         lease_changed_.notify_one();
-        admission_changed_.notify_one();
+        admission_changed_.notify_all();
         if (admission_thread_.joinable()) admission_thread_.join();
         for (auto& worker : threads_) worker.join();
         { std::lock_guard<std::mutex> guard(mutex_); cleanup_shutdown_ = true; }
@@ -918,6 +932,7 @@ public:
                 {"admission_aimd", admission_ ? admission_->metrics() :
                     Json{{"enabled", false}, {"limit", options_.max_active_jobs}}},
                 {"memory_budget", memory_ ? memory_->metrics() : Json{{"enabled", false}}},
+                {"allocator", heap_monitor_.metrics()},
                 {"pdfium", pdfium_metrics()},
                 {"models", pipeline_.model_metrics()},
                 {"endpoints", pipeline_.endpoint_metrics()},
@@ -1176,6 +1191,8 @@ struct Http {
 } // namespace omniocr
 
 int main(int argc, char** argv) {
+    omniocr::heap::initialize();
+
     using namespace omniocr;
     try {
         Options options;

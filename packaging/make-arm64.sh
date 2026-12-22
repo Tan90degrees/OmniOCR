@@ -61,4 +61,7 @@ cp "$root/packaging/verify-arm64.sh" "$dest/verify.sh"
 chmod +x "$dest/run.sh" "$dest/verify.sh"
 [[ ! -f "$dest/server.sh" ]] || chmod +x "$dest/server.sh"
 # Avoid including private local files by generating the checksum manifest in staging.
+if [[ -e "$dest/lib/libjemalloc.so.2" ]]; then
+  cp /usr/share/doc/libjemalloc2/copyright "$dest/share/jemalloc-copyright"
+fi
 (cd "$dest" && find bin lib share configs docs rootfs -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

@@ -1,3 +1,4 @@
+#include "image_cache.hpp"
 #include "document_reader.hpp"
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -19,7 +20,7 @@ void validate_source(const Image& image) {
 Image allocate(int w, int h) {
     if (w <= 0 || h <= 0 || uint64_t(w) * h > std::numeric_limits<size_t>::max() / 3)
         throw std::runtime_error("invalid image dimensions");
-    return {w, h, std::vector<uint8_t>(size_t(w) * h * 3)};
+    return {w, h, image_cache().take(size_t(w) * h * 3)};
 }
 }
 ImageLimits image_file_limits(const Json& settings) {

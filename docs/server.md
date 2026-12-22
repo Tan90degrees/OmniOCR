@@ -199,6 +199,39 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 
 可将 [ACL + PaddleOCR-VL 示例](../configs/acl-paddle-vl-memory-budget.md) 合并到现有配置。首轮对照保持输入、DPI 和模型槽位不变，关联观察阶段等待、文件失败数、吞吐与 Pod 峰值。若容器仍有余量且某阶段持续等待，只增加该阶段额度；若文件频繁被同阶段拒绝，先比较其 `largest_request_bytes` 和 `limit_bytes`，区分单件超额与全局争抢。
 
+## 分配器与图像缓存
+
+在服务配置中合并以下默认值：
+
+```json
+{
+  "server": {
+    "allocator": {
+      "dynamic_reclaim": true,
+      "image_cache_bytes": 67108864,
+      "recover_ratio": 0.70,
+      "high_ratio": 0.80,
+      "critical_ratio": 0.90
+    }
+  }
+}
+```
+
+构建选项 `OMNIOCR_ALLOCATOR=auto|jemalloc|system`。auto 在配置时探测头文件和库。已链接 jemalloc 的二进制仍须携带对应运行库；回退时部署 system 构建。无需 LD_PRELOAD。启动环境的 MALLOC_CONF 可覆盖编译默认策略。
+
+| 进程 | arena 默认数 | 后台线程上限 | dirty / muzzy 衰减时间 |
+| --- | ---: | ---: | ---: |
+| 服务主进程 | 32 | 4 | 2000 / 1000 ms |
+| 每个 PDFium Worker | 2 | 1 | 500 / 0 ms |
+
+主进程每秒读取 cgroup 用量与有限上限，沿用 `server.resource_admission.cgroup_memory_path`，独立于资源准入开关和推理 AIMD。无有效比值时不触发压力回收。阈值必须满足 0 < recover < high < critical ≤ 1。
+
+- 达到 80%：清空并暂停缓存，主进程缩短衰减至最多 250 / 0 ms。Worker 随渲染请求收到压力信号，主动 purge 最快每 5 秒一次。
+- 达到 90%：主进程也主动 purge，间隔至少 5 秒。回落到 70% 或以下恢复正常策略。关闭 dynamic_reclaim 后仍执行缓存容量和过期限制。
+- 主进程只复用将被完整覆写的同容量 RGB 缓冲，单块至少 256 KiB，空闲最多 128 块、合计默认 64 MiB，约 10 秒过期。设 image_cache_bytes 为 0 关闭。空闲池独立于在用文件预算，设置容器余量时应另计。system 构建保留缓存与压力清理，不调用 jemalloc。
+
+`GET /v1/metrics` 的 `allocator` 提供 name、stats_available、pressure、cgroup_ratio、purges_total 和 control_errors_total。统计可用时返回 allocated/active/resident/mapped/retained/dirty/muzzy 的 `*_bytes` 和 fragmentation_ratio（active / allocated）。`allocator.image_cache` 给出缓存字节数、峰值、命中、未命中及淘汰次数。`pdfium.worker_allocators` 是各存活 Worker 最近一次关闭文档时的快照；尚未上报或已回收的进程不在列表中。分配器 resident 不等于进程 RSS，也不代表容器总用量。
+
 ## 资源入口和推理出口
 
 以下为合并到现有配置的片段。所有新增开关默认关闭；建议先打开调度和落盘，再独立对比画质选项。

@@ -82,4 +82,7 @@ build_ubuntu=24.04
 local_backends=HTTP/vLLM,Mock (ACL=OFF,ONNX=OFF)
 glibc=host-compatible-required
 EOF
+if [[ -e "$dest/lib/libjemalloc.so.2" ]]; then
+  cp /usr/share/doc/libjemalloc2/copyright "$dest/share/jemalloc-copyright"
+fi
 (cd "$dest" && find bin lib share configs docs rootfs PACKAGE-INFO -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
