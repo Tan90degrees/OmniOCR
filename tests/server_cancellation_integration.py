@@ -160,4 +160,7 @@ def run(binary):
 
 
 if __name__ == '__main__':
-    run(str(Path(sys.argv[1]).resolve()))
+    from server_lease_integration import run_leases
+    binary = str(Path(sys.argv[1]).resolve())
+    run(binary)
+    run_leases(binary, SlowBackend)

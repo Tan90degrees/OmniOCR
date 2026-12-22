@@ -81,6 +81,38 @@ curl -X POST 'http://127.0.0.1:8080/v1/jobs/upload?extension=.pdf&priority=100' 
 
 `priority` 为可选整数，范围 -1000000 至 1000000，默认 0，数值越大越优先。
 
+## 任务租约
+
+在 `server` 下设置以下字段（v1、v2 相同）。默认关闭，示例服务 `configs/service-demo.json` 显式启用。
+
+```json
+{
+  "job_lease": {
+    "enabled": true,
+    "timeout_seconds": 60,
+    "renew_on_poll": true,
+    "cancel_on_expire": true
+  }
+}
+```
+
+- 提交成功入队时开始计时，排队、读取、推理、收尾都计入；文件上传过程不占租期。超时范围 1～86400 秒，默认 60。计时基于单调时钟，换算为剩余时间返回。
+- 默认 `GET /v1/jobs/{id}` 会将有效租约重置为完整租期。任意有权限的调用方均可续租；运维监控请用列表或指标。若监控必须查询单个任务，可设置 `renew_on_poll: false`，由业务端单独发送心跳。
+- `POST /v1/jobs/{id}/renew`（空请求体）显式续租，返回 200 和最新状态；未启用、已过期、取消中或终态返回 409，未知 ID 返回 404。到期后不能复活任务。建议心跳间隔不超过租期的 1/3，预留网络重试时间。
+- 到期默认进入与主动取消相同的清理路径，`error` 为 `job lease expired`。排空后才变为 `cancelled`；已有的原生调用可能需要等当前批次结束。上传原件仍按 DELETE 规则管理。设置 `cancel_on_expire: false` 时只记一次过期，不取消，也不再续租。
+- 已成功、失败或手动取消的任务停止计时。租期不控制结果保留时间。多副本需按任务路由到原进程，避免代理缓存单任务 GET。
+
+开启时 202 响应新增 `job_lease`（租期和两个行为开关），状态和列表还返回 `remaining_ms` 与 `expired`。指标 `job_lease.active` 只计有效租约，`renewed_total`、`expired_total` 分别统计续租和过期次数。
+
+```bash
+# 单独发送一次心跳，JOB_ID 取自提交响应
+curl -X POST -H "Authorization: Bearer $OCR_API_KEY" "http://127.0.0.1:8080/v1/jobs/$JOB_ID/renew"
+# 自动选择轮询续租或显式心跳，结果流式写入磁盘
+python3 examples/async_client.py book.pdf --base http://127.0.0.1:8080 -o result.json
+```
+
+[完整 Python 示例](../examples/async_client.py) 不重试提交，防止 202 响应丢失后重复提取。只下载所选结果文件，Markdown 引用的图片可通过下方 assets 接口另取。
+
 ## 查询状态、结果与图片
 
 ```bash

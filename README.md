@@ -2,7 +2,9 @@
 
 **面向昇腾生态的 C++17 文档 OCR 框架：多格式输入、按版面区域选择模型、统一输出 Markdown 与 JSON。**
 
-OmniOCR 将文档转成页面图像，使用 PaddleLayout 或 MinerU2.5-Pro 协议进行版面分析，再把正文、标题、表格、公式等区域（BOX）分配给配置的模型。可以混合使用远程 vLLM/HTTP 服务、本地 Ascend ACL/OM 和 ONNX Runtime，并在不同区域类型之间共享模型实例。
+可以用一阶段模型直接解析整页，也可以用 PP-DocLayoutV4 等模型先检测版面，再将正文、表格、公式路由到不同识别服务。两条路径都支持按页输出，适合单文件处理、离线批处理和持续接收作业的 REST 服务。
+
+[运行异步客户端](#异步服务与客户端) · [任务租约](docs/server.md#任务租约) · [共享推理并发](docs/server.md#按-endpoint-共享推理并发) · [客户端源码](examples/async_client.py)
 
 [快速上手](docs/getting-started.md) · [文档目录](docs/README.md) · [配置参考](docs/configuration.md) · [插件与 V3](docs/plugins.md) · [REST API](docs/server.md) · [昇腾部署](docs/ascend.md)
 
@@ -19,17 +21,23 @@ OmniOCR 将文档转成页面图像，使用 PaddleLayout 或 MinerU2.5-Pro 协�
 
 ```mermaid
 flowchart TD
-  A["文件 → 页面图像"] --> B["Paddle / MinerU 版面分析"]
-  B --> C["BOX 类型映射与路由"]
-  C --> D["共享模型实例池"]
-  D --> E["vLLM / HTTP 服务"]
-  D --> F["Ascend ACL / OM"]
-  D --> G["ONNX Runtime"]
-  E --> H["按页与阅读顺序汇总"]
-  F --> H
+  A["文档或图片"] --> B["页面读取与内存预算"]
+  B --> C["PDFium 多进程渲染或图片解码"]
+  C --> D["一阶段：整页识别"]
+  C --> E["两阶段：版面检测"]
+  E --> F["按区域路由与裁剪"]
+  F --> G["文字、表格与公式识别"]
+  D --> H["按页汇总与跨页表格处理"]
   G --> H
-  H --> I["Markdown / JSON / 图片资源"]
+  H --> I["JSON、Markdown 与图片资源"]
 ```
+
+| 使用场景 | 从哪个配置开始 |
+|---|---|
+| 不连接推理服务，先测试客户端 | [Mock REST 服务](configs/service-demo.json) |
+| 整页交给 OpenAI 兼容接口 | [一阶段示例](configs/page-openai.v2.json) |
+| 本地检测版面，远端识别区域 | [PP-DocLayoutV4 + PaddleOCR-VL](configs/doclayout-v4-paddle-vl.v2.json) |
+| 自定义 HTTP 请求和响应 | [动态库插件示例](examples/http-plugin) |
 
 `models` 定义模型池，`layout.model` 选择版面模型，`routes` 按 BOX 类型选择模型或执行保存图片、跳过识别等动作。多个类型引用**同一个模型 ID** 就共享实例池；不同 ID 即使指向同一文件也会分别加载。
 
@@ -73,6 +81,59 @@ ctest --test-dir build --output-on-failure
 输出为 `out/demo/result.md`、`out/demo/result.json` 和按配置生成的 `assets/`。**demo 使用 Mock，输出包含 `[MOCK]`，用于验证流程，不执行真实 OCR。** 输出目录必须不存在或为空；重复运行请换新目录。
 
 要处理 PDF/Office，先按 [输入格式说明](docs/input-formats.md) 安装转换器。完整构建选项、离线依赖、CLI 用法和 REST 演示见 [快速上手](docs/getting-started.md)；x64 / ARM64 原生构建与各自离线包见 [双架构离线包说明](packaging/README.md)。
+
+## 异步服务与客户端
+
+完成上面的依赖安装后，启用 REST 构建。在仓库根目录启动带 **60 秒租约** 的本地 Mock 服务：
+
+```bash
+sudo apt-get install -y libmicrohttpd-dev
+cmake -S . -B build -DOMNIOCR_WITH_SERVER=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+./build/omniocr-server --config configs/service-demo.json
+```
+
+在另一个终端用 [Python 标准库客户端](examples/async_client.py) 提交文件。将文件名换成自己的文件：
+
+```bash
+python3 examples/async_client.py example.png -o out/result.json
+python3 examples/async_client.py book.pdf --format markdown -o out/book.md
+```
+
+默认上传原始文件。若已配置 `server.allowed_input_root`，可用 `--server-path /data/book.pdf` 提交服务器路径。远程访问用 `--base` 指定地址，鉴权令牌从 `OCR_API_KEY` 读取。客户端打印任务 ID 和进度，等待时按 Ctrl+C 会请求取消。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as OmniOCR
+    participant M as 推理服务
+    C->>S: 提交文件
+    S-->>C: 202、任务 ID 和租期
+    S->>M: 发起推理
+    alt 客户端保持在线
+        loop 任务未结束
+            C->>S: 查询单个任务并续租
+            S-->>C: 当前状态和已完成页数
+        end
+        M-->>S: 返回模型结果
+        C->>S: 成功后下载结果
+        S-->>C: JSON 或 Markdown
+    else 客户端退出且租约过期
+        S->>S: 取消排队和在途工作
+        S->>S: 清理输出并释放配额
+    end
+```
+
+**租期限制的是两次续租之间的间隔，长文档可以运行数小时。** 普通配置默认关闭租约，启用方法见[任务租约](docs/server.md#任务租约)。列表、指标和下载不会续租。服务重启后任务索引不会恢复，多副本部署时请将同一任务的后续请求路由到原实例。
+
+## 长短文件混跑
+
+| 控制位置 | 配置 | 观察指标 |
+|---|---|---|
+| 文件入口 | [资源准入](docs/server.md#资源入口和推理出口)：按 CPU 和内存余量接收新任务 | `resource_admission` |
+| 渲染与结果 | [内存预算](docs/server.md#按文件的内存预算)、`fair_pages`、`stream_results` | `memory_budget.stages`、`pdfium.yields` |
+| 推理出口 | [endpoint 共享窗口](docs/server.md#按-endpoint-共享推理并发)可覆盖模型独立并发；AIMD 根据推理反馈调节 | `endpoints.<组名>.inflight`、`concurrency_limit` |
+| 失联回收 | [任务租约](docs/server.md#任务租约) | `job_lease.active`、`job_lease.expired_total` |
 
 ## 接入真实模型
 
