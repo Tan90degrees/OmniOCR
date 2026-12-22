@@ -265,7 +265,9 @@ class ServerScheduler {
     void arm_locked(Job& job) {
         disarm_locked(job);
         job.deadline = LeaseClock::now() + std::chrono::seconds(lease_seconds_);
-        if (deadlines_.emplace(job.deadline, job.id).first == deadlines_.begin())
+        // Compare after insertion: begin() must not be evaluated on the old set.
+        const auto inserted = deadlines_.emplace(job.deadline, job.id).first;
+        if (inserted == deadlines_.begin())
             lease_changed_.notify_one();
     }
     void cancel_locked(const std::shared_ptr<Job>& job, const char* reason) {
