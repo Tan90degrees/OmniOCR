@@ -18,6 +18,18 @@ InferenceAimd::Settings config() {
 void complete(InferenceAimd& c, int pages, InferenceAimd::Time t) {
     for (int i = 0; i < pages; ++i) c.complete(true,false,t);
 }
+void item_rate() {
+    InferenceAimd c(config(),start);
+    c.active(2,start);
+    complete(c,5,start+500ms);
+    c.complete(true,false,start+1s);
+    c.active(4,start+1s);
+    c.complete(true,false,start+1500ms,5);
+    c.complete(true,false,start+2s,4);
+    const auto m=c.metrics(start+2s);
+    check(c.limit()==8 && m["window_items_per_second"]==9 && m["window_requests"]==2,
+          "fewer calls carrying more successful items must not cause backoff");
+}
 void explore() {
     InferenceAimd c(config(), start);
     c.active(1, start);
@@ -129,6 +141,7 @@ void cgroup() {
 }
 int main() {
     try {
+        item_rate();
         explore();
         single_slot_replacement();
         pressure();

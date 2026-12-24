@@ -7,7 +7,7 @@
 #include <string>
 
 namespace omniocr {
-// Called under one model pool mutex, counts actual HTTP requests.
+// Called under one model pool mutex, limits HTTP calls, optimizes successful items per second.
 class InferenceAimd {
 public:
     using Clock = std::chrono::steady_clock;
@@ -38,16 +38,16 @@ private:
     enum class Phase { SlowStart, Probe, Hold, Backoff } phase_ = Phase::SlowStart;
     Time since_, last_, idle_since_, next_probe_, next_decrease_;
     Clock::duration saturated_{};
-    uint64_t requests_ = 0, last_requests_ = 0, increases_ = 0, decreases_ = 0,
+    uint64_t items_ = 0, last_items_ = 0, requests_ = 0, last_requests_ = 0, increases_ = 0, decreases_ = 0,
         overloads_ = 0;
-    double base_rate_ = 0, last_rate_ = 0, last_saturation_ = 0, last_gain_ = 0;
+    double last_item_rate_ = 0, base_rate_ = 0, last_rate_ = 0, last_saturation_ = 0, last_gain_ = 0;
     const char* reason_ = "initial";
 
     void reset(Time now, int delay_ms = 0) {
         since_ = now + std::chrono::milliseconds(delay_ms);
         last_ = now;
         saturated_ = {};
-        requests_ = 0;
+        items_ = requests_ = 0;
     }
     void change(size_t next, Phase phase, const char* reason, Time now) {
         if (next > limit_) ++increases_;
@@ -93,7 +93,7 @@ public:
         }
         active_ = count;
     }
-    void complete(bool success, bool overloaded, Time now = Clock::now()) {
+    void complete(bool success, bool overloaded, Time now = Clock::now(), size_t items = 1) {
         advance(now);
         if (overloaded) {
             ++overloads_;
@@ -105,7 +105,7 @@ public:
             }
             return;
         }
-        if (success && now >= since_) ++requests_;
+        if (success && now >= since_) { ++requests_; items_ += items; }
         if (now < next_decrease_ || now < since_) return;
         if (phase_ == Phase::Backoff) {
             hold(now, "backoff_recovery");
@@ -128,7 +128,9 @@ public:
             return;
         }
         last_requests_ = requests_;
-        const double rate = last_rate_ = requests_ / seconds;
+        last_items_ = items_;
+        last_rate_ = requests_ / seconds;
+        const double rate = last_item_rate_ = items_ / seconds;
         reset(now);
         last_gain_ = base_rate_ > 0 ? rate / base_rate_ - 1 : 0;
         if (previous_limit_) {
@@ -155,6 +157,7 @@ public:
                             phase_ == Phase::Hold ? "hold" : "backoff";
         return {{"enabled", true}, {"limit", limit_}, {"inflight", active_}, {"min_concurrency", cfg_.minimum},
             {"max_concurrency", cfg_.maximum}, {"phase", phase}, {"last_reason", reason_},
+            {"window_items", last_items_}, {"window_items_per_second", last_item_rate_},
             {"window_requests", last_requests_}, {"window_requests_per_second", last_rate_},
             {"window_saturation_ratio", last_saturation_}, {"throughput_gain", last_gain_},
             {"increases_total", increases_}, {"decreases_total", decreases_}, {"overloads_total", overloads_},

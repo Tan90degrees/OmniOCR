@@ -163,7 +163,7 @@ curl -X DELETE -H "Authorization: Bearer $OCR_API_KEY" \
 
 `GET /v1/metrics` 返回受相同 API key 保护的 JSON 快照：`active_jobs`、`reserved_jobs`、`queued_documents`、`queued_pages`、`queued_page_bytes`、`reserved_page_bytes`、`inflight_upload_bytes` 以及 `admitted_total`、`succeeded_total`、`failed_total`、`cancelled_total`、`rejected_total`。已接受任务满足 `admitted_total = succeeded_total + failed_total + cancelled_total + active_jobs`；预留请求另见 `reserved_jobs`。计数器只覆盖当前进程，重启后清零，不是 Prometheus 文本格式。429 和累计容量 503 均计入 `rejected_total`。
 
-`models.<id>` 下的 `inflight` 按正在执行的 BOX 请求计数，原生组批时一批内的每个 BOX 都计入；`completed_total` 为完成的 BOX 请求数（含失败），`failed_total` 为其中失败数，`overload_total` 为收到后端 429/503 的请求数。固定与自适应模式都更新这些基本指标；等待实例超时的请求计入 `acquisition_timeout_total`，不会计入已完成的推理请求。自适应控制专用的 `window_*` 指标在固定模式下不更新。
+`models.<id>` 下的 `inflight` 按正在执行的 BOX 请求计数，原生组批时一批内的每个 BOX 都计入；`completed_total` 为完成的 BOX 请求数（含失败），`failed_total` 为其中失败数，`overload_total` 为收到后端 429/503 或传输超时 的请求数。固定与自适应模式都更新这些基本指标；等待实例超时的请求计入 `acquisition_timeout_total`，不会计入已完成的推理请求。自适应控制专用的 `window_*` 指标在固定模式下不更新。
 
 启用 [vLLM 视觉 token 分桶调度](configuration.md#vllm-视觉-token-分桶投递可选) 后，可查看 `visual_bucket_mode`、最近的 `visual_dynamic_bucket_ranges` / `visual_dynamic_bucket_sizes`、累计的 `visual_dynamic_bucket_dispatched`、`visual_selected_capture_size`、`visual_waves_total`、`visual_wave_requests_total`、`inflight_visual_tokens` 与 `peak_inflight_visual_tokens`。`visual_bucket_dispatched` 只统计静态边界，动态模式下应看临时桶指标。这些是客户端估算和投递指标，不能替代服务端的实际连续批处理与缓存指标。
 
@@ -286,9 +286,9 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 旧 server.admission_aimd 是入口兼容别名，旧探测参数不再生效；迁移时把探测参数放到模型。
 指标 resource_admission 与旧别名均可读取。
 
-出口只根据各 HTTP 模型实际槽位饱和度、成功请求/s 和后端过载信号调节。饱和后慢启动、加性探测、
+出口只根据各 HTTP 模型实际槽位饱和度、成功推理项/s 和后端过载信号调节。饱和后慢启动、加性探测、
 收益不足回到前次窗口，429/503/超时乘性退避，冷却期不重复降窗。支持标量 vllm、http_json、
-http_multipart，可与视觉分桶共用，不与旧 adaptive_concurrency token 控制器或原生 batch 混用。
+http_multipart，可与标量视觉分桶或 http_json 原生批量共用，不与旧 adaptive_concurrency token 控制器混用。
 上限取物理槽位和视觉 max_num_seqs 较小值。观察 models.<id>.inference_aimd、
 response_peak_bytes、response_bytes_total；校准 max_response_bytes 必须覆盖长表格。
 要达到 128 还需要足量 BOX 工作者或异步识别并发；监控入口等待和出口饱和度后再增大。
@@ -330,11 +330,11 @@ shared_frames 使用匿名 memfd，主进程读入自有 RGB，创建失败回�
 - 按 HTTP 模型（v2 为 executor）的 endpoint 或 batch_endpoint 完整字符串匹配，含路径、查询参数及末尾斜杠。
   命中任一地址，整个模型进入该组，标量与原生批量请求都受控。可在同一数组列出多个别名；
   同一 URL 不能重复配置，单个模型不能跨组。未匹配的模型保持独立。
-- 组配置**替换**模型 max_concurrent_requests、inference_aimd 和旧 adaptive_concurrency。
+- 组配置**替换**模型 max_concurrent_requests、max_inflight_items、inference_aimd 和旧 adaptive_concurrency。
   不写组内 inference_aimd 即固定并发。每组上限 1～128，一个模型可以用满全部名额，
   多模型按先到先得共享。比如两个模型原来各限 1、64，组限 32 后任一模型均可占 32，两者总和也最多 32。
   每模型独立创建足够的客户端槽位，instance_overrides 仅应用到有效槽位，后续槽位沿用默认批量配置。
-- 一次原生批量调用占一个名额。各模型的预处理、插件、响应解析、队列深度、申请超时及
+- 一次原生批量调用占一个调用名额和实际条目数的 items 额度。组内设置 max_inflight_items（1–16384，默认 16384）共享条目总量。各模型的预处理、插件、响应解析、队列深度、申请超时及
   视觉调度的 max_num_seqs 等协议约束保留。共享等待沿用本次 acquire_timeout_ms 的剩余时间。
   组 AIMD 只接收组内调用结果，不读取入口 CPU 或内存信号。
 - 共享范围是一个 ModelRegistry（REST 单进程），不同 Pod 不共享。查看 /v1/metrics 的

@@ -90,6 +90,9 @@ void validate_config(const Json& c) {
         positive(m, "max_concurrent_requests", m.value("instances", 1), 128);
         positive(m, "acquire_timeout_ms", 60000, 3600000);
         positive(m, "batch_size", 1, 128);
+        bounded(m, "max_inflight_items", 1, 16384);
+        for (const auto* key : {"max_batch_pixels", "max_batch_bytes", "max_pending_bytes"})
+            bounded(m, key, 1, 1ULL << 40);
         positive(m, "max_pending_requests", 256, 100000);
         const auto batch_size = m.value("batch_size", 1);
         int wait = 5;
@@ -163,8 +166,8 @@ void validate_config(const Json& c) {
             if (visual.value("enabled",false)) cap=std::min(cap,visual.value("max_num_seqs",cap));
             if (InferenceAimd::Settings(a,cap).enabled)
                 require((backend=="vllm" || backend=="http_json" || backend=="http_multipart") &&
-                    !needs_batch && !m.value("adaptive_concurrency",Json::object()).value("enabled",false),
-                    "inference_aimd requires scalar HTTP without adaptive_concurrency");
+                    !m.value("adaptive_concurrency",Json::object()).value("enabled",false),
+                    "inference_aimd requires HTTP without adaptive_concurrency");
         }
         if (m.contains("adaptive_concurrency")) {
             const auto& adaptive = m.at("adaptive_concurrency");
@@ -319,7 +322,9 @@ void validate_config(const Json& c) {
                 for (const auto& [key, value] : fields.items())
                     require(allowed_name(key) && key != file && value.is_primitive(), "invalid multipart form field: " + key);
             }
-            if (backend == "http_json" && needs_batch) {
+            if (backend == "http_json" && needs_batch && m.contains("parameters"))
+                require(m.at("parameters").is_object(), "batch parameters must be an object");
+            if (backend == "http_json" && m.contains("batch_endpoint")) {
                 const auto endpoint = m.at("batch_endpoint").get<std::string>();
                 require(endpoint.rfind("http://", 0) == 0 || endpoint.rfind("https://", 0) == 0,
                         "batch_endpoint must be an HTTP(S) URL");

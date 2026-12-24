@@ -16,15 +16,15 @@ class HttpModel final : public Model {
         if (it == usage.end() || !it->is_number_integer() || *it <= 0) return 0;
         return it->get<size_t>();
     }
-    void observe(const Json& response, bool count_usage = true) {
+    void observe(const Json& response, bool check_length = true) {
         auto truncated = [](const Json& item) {
             return item.contains("finish_reason") && item.at("finish_reason") == "length";
         };
         auto choices = response.find("choices");
-        if (truncated(response) || (choices != response.end() && choices->is_array() &&
-                                    !choices->empty() && truncated(choices->front())))
+        if (check_length && (truncated(response) || (choices != response.end() && choices->is_array() &&
+                                    !choices->empty() && truncated(choices->front()))))
             throw std::runtime_error("model output truncated; raise max_tokens");
-        if (!count_usage || !response.contains("usage")) return;
+        if (!response.contains("usage")) return;
         const auto& usage = response.at("usage");
         last_tokens_ += tokens(usage, "total_tokens");
         last_completion_tokens_ += tokens(usage, "completion_tokens");
@@ -36,6 +36,7 @@ class HttpModel final : public Model {
         return response;
     }
     Json send(HttpClient& client, Json payload, bool batch) {
+        if (batch && config_.contains("parameters")) payload["parameters"]=config_.at("parameters");
         if (!plugin_) return client.post(payload);
         throw_if_cancelled();
         payload["phase"] = "request";
@@ -56,13 +57,13 @@ class HttpModel final : public Model {
 public:
     HttpModel(Json config, size_t index) : config_(std::move(config)), client_(config_) {
         if (config_.contains("request_plugin")) plugin_ = make_http_plugin(config_, index);
-        if (config_.contains("batch_endpoint")) {
+        if (config_.value("batch_size",1)>1 && config_.contains("batch_endpoint")) {
             auto settings = config_;
             settings["endpoint"] = config_.at("batch_endpoint");
             batch_client_ = std::make_unique<HttpClient>(std::move(settings));
         }
     }
-    bool supports_batch() const override { return config_.at("backend") == "http_json" && !!batch_client_; }
+    bool supports_batch() const override { return config_.at("backend") == "http_json" && config_.value("batch_size",1)>1; }
     size_t last_response_bytes() const override {
         return batch_client_ ? batch_client_->response_bytes() : client_.response_bytes();
     }
@@ -74,15 +75,18 @@ public:
         Json requests = Json::array();
         for (const auto& input : inputs) {
             if (!input.image) throw std::runtime_error("null batch image");
-            requests.push_back(request(*input.image, input.prompt, input.score));
+            auto item=request(*input.image, input.prompt, input.score);
+            if (plugin_) item["index"]=requests.size();
+            requests.push_back(std::move(item));
         }
-        auto response = post(*batch_client_, {{"requests", std::move(requests)}}, true);
+        auto response = post(batch_client_ ? *batch_client_ : client_, {{"requests", std::move(requests)}}, true);
         const auto& results = response.at("results");
         if (!results.is_array() || results.size() != inputs.size())
             throw std::runtime_error("HTTP batch response count mismatch");
         // Prefer aggregate usage over per-item usage; never count both.
         const bool aggregate = last_tokens_ != 0;
-        for (const auto& result : results) observe(result, !aggregate);
+        // Item errors (including truncation) are resolved individually by the pool.
+        if (!aggregate) for (const auto& result : results) observe(result, false);
         return results.get<std::vector<Json>>();
     }
     Json request(const Image& image, const std::string& prompt, std::optional<double> score) const {

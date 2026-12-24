@@ -1,4 +1,5 @@
 #include "omniocr/core.hpp"
+#include "../src/native_batch.hpp"
 #include "../src/backends/http_client.hpp"
 #include <chrono>
 #include <condition_variable>
@@ -37,6 +38,54 @@ struct Client : Model {
         return std::vector<Json>(inputs.size(),infer(*inputs.front().image,"batch"));
     }
 };
+void limits_and_cancel() {
+    Backend backend;
+    auto factory=[&](const Json&,size_t){ return std::make_unique<Client>(backend); };
+    Json model={{"backend","http_json"},{"endpoint","http://infer"},{"batch_size",4},
+                {"max_batch_wait_ms",200},{"max_batch_pixels",2},{"max_batch_bytes",8},
+                {"max_pending_bytes",8},{"max_concurrent_requests",3}};
+    Json group={{"endpoints",Json::array({"http://infer"})},{"max_concurrent_requests",3},
+                {"max_inflight_items",2}};
+    ModelRegistry pool({{"a",model},{"b",model}},factory,
+        {{"enabled",true},{"groups",{{"shared",group}}}});
+    Image image{1,1,{0,0,0}};
+    std::atomic<bool> cancel{false};
+    auto submit=[&](std::string name,bool cancellable=false) {
+        return std::async(std::launch::async,[&,name,cancellable]{
+            CancellationScope scope(cancellable ? &cancel : nullptr);
+            return pool.infer(name,image,"x");
+        });
+    };
+    auto first=submit("a",true),second=submit("a");
+    {
+        std::unique_lock<std::mutex> lock(backend.mutex);
+        check(backend.ready.wait_for(lock,2s,[&]{return backend.active==1;}),"no batch");
+    }
+    auto third=submit("b"),fourth=submit("b");
+    auto until=std::chrono::steady_clock::now()+1s;
+    while (pool.endpoint_metrics()["shared"]["queued"]!=1 && std::chrono::steady_clock::now()<until)
+        std::this_thread::sleep_for(5ms);
+    auto stats=pool.endpoint_metrics()["shared"];
+    check(stats["queued"]==1 && stats["inflight_items"]==2 && stats["inflight"]==1,
+          "shared item limit bypassed");
+    cancel=true;
+    backend.release();
+    try { first.get(); throw std::runtime_error("cancelled item succeeded"); } catch (const Cancelled&) {}
+    for (auto* f:{&second,&third,&fourth}) check(f->get()["text"]=="batch","lost sibling");
+    bool rejected=false;
+    try { pool.infer("a",image,"oversized"); } catch (const std::runtime_error&) { rejected=true; }
+    const auto m=pool.scheduler_metrics()["a"]["batch"];
+    check(rejected && m["queue_rejected_total"]==1 && m["partial_failed_batches_total"]==1 &&
+          m["flush_budget_total"]==1 && m["inflight_batches"]==0,"batch metrics");
+    stats=pool.endpoint_metrics()["shared"];
+    check(stats["peak_inflight_items"]==2 && stats["inflight_items"]==0 &&
+          stats["failed_items_total"]==1,"endpoint items leaked");
+    std::vector<native_batch::Item> out(2);
+    bool invalid=false;
+    try { native_batch::split({Json{{"index",0}},Json{{"index",0}}},out); }
+    catch (const std::runtime_error&) { invalid=true; }
+    check(invalid,"duplicate indexes accepted");
+}
 void test() {
     Backend backend;
     auto factory=[&](const Json&,size_t){ return std::make_unique<Client>(backend); };
@@ -90,6 +139,6 @@ void test() {
 }
 }
 int main() {
-    try { test(); }
+    try { test(); limits_and_cancel(); }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

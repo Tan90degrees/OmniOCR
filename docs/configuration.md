@@ -142,7 +142,7 @@ REST `/v1/metrics` 新增顶层 `recognition`；C++ 可调用 `Pipeline::recogni
 
 `instance_overrides` 可按活跃槽位编号覆盖 `batch_size` 和 `max_batch_wait_ms`，数组第 0 项对应实例 0，未列出的实例继承模型级设置。所有实例从**同一个模型 ID 的全局 BOX 队列**取任务；空闲实例按各自的批大小取队首请求，达到其窗口时执行尾批，避免预先将 BOX 固定分片到繁忙实例。队列上限至少覆盖模型级与各实例设置中最大的批大小；静态 batch ONNX/ACL 权重必须与相应实例的设置匹配，不同尺寸的实例要有相容的模型形状。`batch_size: 1` 的槽位直接执行单条推理。若所有实例都设为 1，沿用无后台组批线程的有界 FIFO 实例租赁路径。同步路径的输入并发受 `box_workers` 限制；异步路径改由独立识别池供给模型队列。
 
-只有支持一次真实批量调用的后端接受 `batch_size>1`：ONNX、导出固定 batch 的 ACL OM、带显式 `batch_endpoint` 的 `http_json`、mock 及实现批量入口的 C ABI v2 插件。无批量能力的 C ABI v1/C++ 后端在初始化时报错，不会在组批后逐条串行执行。`vllm` 的 Chat Completions 单请求协议不接受一次多图多任务批量调用；请保持框架 `batch_size=1`，用 `max_concurrent_requests` 向同一服务发出并发请求，在 vLLM 服务中配置其自身的连续批处理容量。组批窗口会增加低负载单请求延迟；批大小也不是并发槽位或 vLLM `max_num_seqs` 的别名。
+只有支持一次真实批量调用的后端接受 `batch_size>1`：ONNX、导出固定 batch 的 ACL OM、支持批量协议的 `http_json`、mock 及实现批量入口的 C ABI v2 插件。无批量能力的 C ABI v1/C++ 后端在初始化时报错，不会在组批后逐条串行执行。`vllm` 的 Chat Completions 单请求协议不接受一次多图多任务批量调用；请保持框架 `batch_size=1`，用 `max_concurrent_requests` 向同一服务发出并发请求，在 vLLM 服务中配置其自身的连续批处理容量。组批窗口会增加低负载单请求延迟；批大小也不是并发槽位或 vLLM `max_num_seqs` 的别名。参见 [批量预算、AIMD 和压测配置](native-batching.md)。
 
 一次底层批量推理整体失败时，该批次内所有请求收到同一个模型错误，按各自 BOX 的候选模型或 `on_error` 策略处理；不会自动重试整个批次，以免重复执行外部推理。部署前应验证模型能接受批内不同文件的输入与 prompt，并单独测高低负载下的吞吐、P95/P99 和内存占用。
 
@@ -267,7 +267,7 @@ Paddle 布局返回：
 
 自定义服务也可返回 `normalized` 布局：`{"boxes":[{"type":"text","bbox":[...],"order":0}]}`。识别服务返回 `{"text":"..."}`。
 
-可选批量端点采用 `POST batch_endpoint`：请求 `{"requests":[{"image":"data:image/png;base64,...","width":1000,"height":1400,"prompt":"..."},...]}`；响应 `{"results":[{"text":"..."},...]}`，结果个数和顺序必须与请求一致。布局返回的每个 `results` 元素仍使用单张布局格式。服务必须真正按 batch 推理；若只在服务端循环调用单张模型，虽然协议可用，却没有原生 batch 加速。
+批量使用 `POST batch_endpoint`（省略时 POST 到原 endpoint）：请求 `{"requests":[{"image":"data:image/png;base64,...","width":1000,"height":1400,"prompt":"..."},...]}`；响应 `{"results":[{"text":"..."},...]}`，结果个数和顺序必须与请求一致。布局返回的每个 `results` 元素仍使用单张布局格式。服务必须真正按 batch 推理；若只在服务端循环调用单张模型，虽然协议可用，却没有原生 batch 加速。
 
 ### 启动 Paddle 桥接服务
 
