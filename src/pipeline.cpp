@@ -1,4 +1,5 @@
 #include "image_cache.hpp"
+#include "head_capture.hpp"
 #include "document_reader.hpp"
 #include "omniocr/core.hpp"
 #include "omniocr/plugins.hpp"
@@ -95,9 +96,18 @@ Json Pipeline::recognition_metrics() {
 }
 Page Pipeline::process_page(int number, const Image& image, const fs::path& output_dir,
                             int box_workers, const BoxSubmit& submit, const CancellationToken& cancel,
-                            MemoryLease* budget, MemoryLease* result_budget, const fs::path& source) {
+                            MemoryLease* budget, MemoryLease* result_budget, const fs::path& source, HeadCapture* head) {
     CancellationScope page_scope(cancel.get());
     throw_if_cancelled();
+    if (head) {
+        const double scale = std::min(1., 1920. / std::max(image.width, image.height));
+        const int w = std::max(1, int(image.width * scale)), h = std::max(1, int(image.height * scale));
+        auto scratch = budget ? budget->reserve(memory::box, 35ULL*w*h + 3*memory::MiB) : MemoryLease{};
+        const auto name = "head-page-" + std::to_string(number) + ".png";
+        if (scale < 1) head->save(image.resize(w, h), output_dir, name);
+        else head->save(image, output_dir, name);
+        throw_if_cancelled();
+    }
     if (config_.contains("page_model")) {
         const auto& stage = config_.at("page_model");
         std::array<int, 2> size;
@@ -248,7 +258,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                     const auto pixels = uint64_t(shape.width) * shape.height;
                     const auto base = mul(pixels, 3);
                     uint64_t scratch = region.box.rotation ? base : 0;
-                    if (action == "image" || route->value("save_crop", false))
+                    if (head || action == "image" || route->value("save_crop", false))
                         scratch = std::max(scratch, add(mul(pixels, 32), 3 * MiB));
                     if (stages) for (const auto& stage : *stages)
                         scratch = std::max(scratch, stage_workspace(*models_, stage, shape,
@@ -271,6 +281,20 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                     std::ofstream out(output_dir / region.asset, std::ios::binary);
                     out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
                     if (!out) throw std::runtime_error("cannot write crop asset");
+                }
+                if (head) {
+                    const auto name = "head-crop-" + std::to_string(number) + "-" + std::to_string(i) + ".png";
+                    Json info = {{"width",crop.width},{"height",crop.height},{"scale",hd ? factor : 1},
+                                 {"cropper",route->value("cropper","bbox_crop")}};
+                    if (info["cropper"] == "bbox_crop" || info["cropper"] == "polygon_mask_crop") {
+                        const bool mask = info["cropper"] == "polygon_mask_crop" && !region.box.polygon.empty();
+                        info["bounds"] = image.crop_bounds(mask && region.box.crop_bbox ?
+                                                          *region.box.crop_bbox : region.box.bbox);
+                    }
+                    if (!region.asset.empty()) info["asset"] = region.asset;
+                    else if (head->save(crop, output_dir, name)) info["asset"] = "assets/" + name;
+                    if (result_budget) result_budget->retain(json_resident_bytes(info));
+                    region.box.extensions["omniocr.head"] = std::move(info);
                 }
                 if (action == "recognize") {
                     const auto bytes = crop.rgb.size();

@@ -150,6 +150,7 @@ struct BatchResult {
 };
 class RecognitionTaskPool;
 class MemoryLease;
+struct HeadCapture;
 class Pipeline {
 public:
     explicit Pipeline(Json config, ModelFactory factory = make_model);
@@ -169,7 +170,7 @@ private:
                       int box_workers, const BoxSubmit& submit = {},
                       const CancellationToken& cancel = {},
                       MemoryLease* memory = nullptr, MemoryLease* result = nullptr,
-                      const fs::path& source = {});
+                      const fs::path& source = {}, HeadCapture* head = nullptr);
     uint64_t estimated_page_resident_bytes(int width, int height) const;
     Json config_;
     std::map<std::string, std::vector<Json>> recognition_stages_;
