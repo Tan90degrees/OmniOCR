@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OmniOCR · 解析工作台</title>
+<link rel="stylesheet" href="/katex.css"><link rel="stylesheet" href="/style.css">
+<script defer src="/katex.js"></script><script defer src="/math.js"></script>
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <button id="collapse" title="切换任务栏" data-icon="panel-left"></button>
+  <div class="brand"><i data-icon="scan-line"></i>OmniOCR</div><span class="subtitle">解析工作台</span>
+  <span id="connection"><b></b><span id="address">连接中</span></span>
+  <button id="new" class="primary" data-icon="plus">新建任务</button>
+</header>
+<main>
+  <aside id="sidebar">
+    <div class="row"><strong>任务列表</strong><small id="total">0</small><button id="refresh" class="end" title="刷新" data-icon="refresh-cw"></button></div>
+    <select id="filter" aria-label="按状态筛选"><option value="">全部状态</option></select>
+    <div id="jobs"></div>
+    <div class="row foot"><button id="older" data-icon="chevron-left" title="更早的任务"></button><span id="range"></span><button id="newer" data-icon="chevron-right" title="更新的任务"></button></div>
+  </aside>
+  <section id="space">
+    <div id="blank">
+      <div class="sheets"><i data-icon="scan-text"></i></div>
+      <h2>对照原页，检查解析结果</h2>
+      <p id="hint">拖入文件，或从左侧选择已有任务</p>
+      <button class="primary" id="choose" data-icon="file-up">选择文件</button>
+    </div>
+    <div id="work" hidden>
+      <div class="row bar"><strong id="name"></strong><span id="state"></span><span id="mode"></span>
+        <a class="end" id="download" data-icon="download" download>原文件</a>
+        <button id="cancel" data-icon="circle-stop">取消任务</button>
+        <button id="remove" data-icon="trash-2">删除</button>
+      </div>
+      <div id="progress"></div>
+      <div id="compare" hidden>
+        <section class="source">
+          <div class="row tools"><strong>原始页面</strong>
+            <button id="boxes" aria-pressed="true" data-icon="scan">显示框</button>
+            <button class="end" id="minus" data-icon="minus" title="缩小"></button>
+            <button id="zoom" title="适应宽度">100%</button>
+            <button id="plus" data-icon="plus" title="放大"></button>
+          </div>
+          <div id="canvas"><div id="sheet"><img id="preview" alt="原始页面"><div id="overlay"></div></div><p id="missing"></p></div>
+          <div class="row foot"><button id="prev" data-icon="chevron-left" title="上一页"></button>
+            <input type="number" min="1" id="page" aria-label="跳转页码"> / <span id="pages"></span>
+            <button id="next" data-icon="chevron-right" title="下一页"></button><span class="end" id="size"></span>
+          </div>
+        </section>
+        <section class="output">
+          <div class="row tools">
+            <select id="scope" aria-label="结果范围"><option value="page">本页解析</option><option value="all">全文解析</option></select>
+            <div class="tabs end" id="formats"><button value="render">渲染</button><button value="raw">源码</button><button value="json">JSON</button></div>
+            <button id="copy" title="复制结果" data-icon="copy"></button>
+          </div>
+          <article id="result"></article>
+          <div class="row foot"><span id="count"></span><span class="end">悬停查看 · 点击固定</span></div>
+        </section>
+      </div>
+    </div>
+  </section>
+</main>
+<section id="pop" hidden>
+  <div class="row"><strong id="kind"></strong><span id="score"></span><button class="end" id="pin" data-icon="pin" title="固定"></button><button id="close" data-icon="x" title="关闭"></button></div>
+  <div id="detail"></div><a id="cropLink" target="_blank" rel="noopener"><img id="crop" alt="实际裁剪"></a>
+  <div class="row"><div class="tabs" id="boxFormats"><button value="render">渲染</button><button value="raw">源码</button><button value="json">JSON</button></div><button class="end" id="copyBox" data-icon="copy" title="复制区块"></button></div>
+  <article id="boxText"></article>
+</section>
+<dialog id="dialog"><form id="create">
+  <div class="row"><strong>新建解析任务</strong><button class="end" type="button" id="dismiss" data-icon="x" title="关闭"></button></div>
+  <div class="tabs" id="inputModes"><button type="button" value="file">本地上传</button><button type="button" value="path">服务端路径</button></div>
+  <label id="drop"><i data-icon="cloud-upload"></i><span id="filename">点击选择或拖入文件</span><input type="file" id="file" hidden></label>
+  <input id="path" placeholder="/data/example.pdf" hidden>
+  <label class="row"><input type="checkbox" id="head" checked>调试模式 · Head</label>
+  <p>保留页面预览与两阶段裁剪图。关闭后按普通任务提交。</p>
+  <button class="primary" type="submit" id="send" data-icon="arrow-up">提交任务</button>
+</form></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

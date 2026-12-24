@@ -65,3 +65,42 @@ with TemporaryDirectory() as folder:
         assert request(base, url + '/assets/head-page-1.png')[0] == 200
         assert request(base, url + '/assets/head-crop-1-0.png')[0] != 200
 print('PASS: head upload/path, rotated crop, streaming, single stage, opt-out and isolation')
+
+# Optional local client; no Node runtime needed to build or deploy OmniOCR.
+if '--proxy' in sys.argv:
+    import os
+    import socket
+    import subprocess
+    from urllib.request import Request, urlopen
+
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        path = root / 'test.png'
+        Image.new('RGB', (80, 40), 'blue').save(path)
+        with server(sys.argv[1], root, one) as base:
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+            ui = f'http://127.0.0.1:{port}'
+            proxy = Path(__file__).resolve().parents[1] / 'inspector/server.mjs'
+            with subprocess.Popen(['node', proxy, base], env=dict(os.environ, INSPECTOR_PORT=str(port))) as proc:
+                try:
+                    from server_admission_integration import until
+                    def online():
+                        try:
+                            return urlopen(ui, timeout=2).status == 200
+                        except OSError:
+                            return False
+                    until(online)
+                    req = Request(ui + '/api/v1/jobs/upload?head=1&extension=.png',
+                                  data=path.read_bytes(), headers={'X-Inspector': '1',
+                                  'Content-Type': 'application/octet-stream'})
+                    with urlopen(req, timeout=5) as response:
+                        job = json.load(response)
+                    assert finished(ui + '/api', job['id'])['status'] == 'succeeded'
+                    page = ui + '/api/v1/jobs/' + job['id'] + '/assets/head-page-1.png'
+                    with urlopen(page, timeout=5) as response:
+                        assert Image.open(BytesIO(response.read())).getpixel((0, 0)) == (0, 0, 255)
+                    print('PASS: local inspector proxy upload and preview')
+                finally:
+                    proc.terminate()

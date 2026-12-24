@@ -22,7 +22,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOMNIOCR_WITH_SERVER=ON -DOMNIOCR_ALLOCATOR=jemalloc
           cmake --build build -j2
           ctest --test-dir build --output-on-failure
-          python3 tests/server_head_integration.py build/omniocr-server
+          python3 tests/server_head_integration.py build/omniocr-server --proxy
           python3 tests/server_fd_integration.py build/omniocr-server
           python3 tests/pdfium_integration.py build/omniocr build/omniocr-server
           python3 tests/document_integration.py build/omniocr
