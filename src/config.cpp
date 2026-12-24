@@ -555,7 +555,7 @@ void validate_config(const Json& c) {
         require(std::set<std::string>{"data_dir", "allowed_input_root", "host", "port", "api_key_env",
                                       "max_upload_bytes", "max_jobs", "max_active_jobs",
                                       "max_inflight_upload_bytes", "max_queued_page_bytes", "http_connections",
-                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd", "resource_admission", "stream_results", "fair_pages", "job_lease", "allocator"}.count(key),
+                                      "connection_timeout_seconds", "max_result_bytes", "max_asset_bytes", "memory_budget", "admission_aimd", "resource_admission", "stream_results", "fair_pages", "job_lease", "allocator", "allow_head"}.count(key),
                 "unknown server setting: " + key);
     for (const auto* key : {"data_dir", "allowed_input_root", "api_key_env"})
         if (server.contains(key)) require(server.at(key).is_string() &&
@@ -597,7 +597,7 @@ void validate_config(const Json& c) {
             else require(false, "unknown job_lease setting: " + key);
         }
     }
-    for (auto k : {"stream_results","fair_pages"})
+    for (auto k : {"stream_results","fair_pages","allow_head"})
         if (server.contains(k)) require(server.at(k).is_boolean(), "invalid server feature flag");
     require(!server.contains("admission_aimd") || !server.contains("resource_admission"), "duplicate admission settings");
     if (server.contains("admission_aimd") || server.contains("resource_admission")) {

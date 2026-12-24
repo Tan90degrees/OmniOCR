@@ -84,6 +84,10 @@ ctest --test-dir build --output-on-failure
 
 默认构建优先使用 jemalloc，缺少开发包时回退到系统分配器。可在 CMake 配置时用 `-DOMNIOCR_ALLOCATOR=jemalloc` 强制启用，或用 `-DOMNIOCR_ALLOCATOR=system` 构建无 jemalloc 依赖的版本。参见 [内存回收与指标](docs/server.md#分配器与图像缓存)。
 
+## 独立调试工作台
+
+在 [inspector](inspector/README.md) 目录执行 `npm ci` 和 `npm start -- http://127.0.0.1:8080`，打开 http://127.0.0.1:5173 。支持任务管理、逐页原图对照、全文 Markdown 和单框裁剪检查。工作台独立运行，不打入服务发布包。普通请求无须传任何标记。
+
 ## 异步服务与客户端
 
 完成上面的依赖安装后，启用 REST 构建。在仓库根目录启动带 **60 秒租约** 的本地 Mock 服务：

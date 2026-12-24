@@ -1,4 +1,5 @@
 #include "heap_monitor.hpp"
+#include "head_capture.hpp"
 #include "allocator.hpp"
 #include "page_spool.hpp"
 #include "omniocr/core.hpp"
@@ -41,6 +42,7 @@ namespace {
 struct Options {
     fs::path config, data_dir, allowed_root;
     std::string host = "127.0.0.1", api_key;
+    bool allow_head = true;
     unsigned short port = 8080;
     size_t max_upload_bytes = 64 * 1024 * 1024, max_jobs = 1000;
     size_t max_active_jobs = 64, max_inflight_upload_bytes = 256 * 1024 * 1024;
@@ -170,6 +172,7 @@ class ServerScheduler {
         std::map<int, PageResult> pages;
         std::shared_ptr<memory::File> memory;
         std::string source;
+        std::unique_ptr<HeadCapture> head;
         std::shared_ptr<PageSpool> spool;
         uint64_t largest_spool=0;
         int resume_page=0;
@@ -325,6 +328,11 @@ class ServerScheduler {
                 {"source_bytes", j.uploaded ? j.upload_bytes : 0},
                 {"result_url", "/v1/jobs/" + j.id + "/result"},
                 {"markdown_url", "/v1/jobs/" + j.id + "/result?format=markdown"}};
+        if (j.head) {
+            result["head"] = true;
+            result["pipeline"] = pipeline_.config_.contains("page_model") ? "single_stage" : "two_stage";
+            result["head_omitted"] = j.head->omitted.load();
+        }
         if (lease_seconds_) {
             auto lease = lease_info();
             lease["expired"] = j.expired;
@@ -436,14 +444,14 @@ class ServerScheduler {
                 const bool merge=postprocess_settings_.value("cross_page_tables",Json::object()).value("enabled",false);
                 const auto needed=merge ? std::max(bytes,cap) : bytes;
                 if (memory_) workspace=memory_->acquire(job->memory,memory::finalize,needed);
-                job->spool->finish(job->pages_completed,job->source,postprocess_settings_,schema_version_,
+                job->spool->finish(job->pages_completed,job->source,postprocess_settings_,job->head ? 2 : schema_version_,
                                    memory_?needed:UINT64_MAX);
                 job->spool.reset();
             } else {
                 workspace = memory_ ? memory_->acquire(job->memory, memory::finalize,
                     memory::add(64 * 1024, memory::mul(memory_->retained(*job->memory), 10))) : MemoryLease{};
                 postprocess_document(output.doc, postprocess_settings_);
-                write_outputs(output.doc, job->output, "both", schema_version_);
+                write_outputs(output.doc, job->output, "both", job->head ? 2 : schema_version_);
             }
             output.doc = {};
             output.retained.clear();
@@ -624,9 +632,9 @@ class ServerScheduler {
                     pipeline_.process_page(work.number, work.image, work.job->output,
                         options_.box_workers, [this](std::function<void()> task) {
                             return box_pool_.submit(std::move(task));
-                        }, work.job->cancel, &work.memory, &retained, work.job->input) :
+                        }, work.job->cancel, &work.memory, &retained, work.job->input, work.job->head.get()) :
                     pipeline_.process_page(work.number, work.image, work.job->output, 1, {}, work.job->cancel,
-                                           &work.memory, &retained, work.job->input);
+                                           &work.memory, &retained, work.job->input, work.job->head.get());
                 uint64_t spooled=0;
                 if (work.job->spool) {
                     auto scratch = memory_ ? memory_->acquire(work.job->memory,memory::finalize,
@@ -807,9 +815,10 @@ public:
         return true;
     }
     void submit(const std::string& id, const fs::path& input, int priority,
-                size_t upload_bytes = 0, bool uploaded = false) {
+                size_t upload_bytes = 0, bool uploaded = false, bool head = false) {
         auto job = std::make_shared<Job>();
         job->id = id; job->input = input;
+        if (head) job->head = std::make_unique<HeadCapture>(options_.max_asset_bytes);
         job->output = options_.data_dir / "jobs" / id / "output";
         if (stream_) job->spool=std::make_shared<PageSpool>(job->output);
         job->priority = priority;
@@ -966,6 +975,7 @@ public:
 
 namespace {
 struct Request {
+    bool head = false;
     bool upload = false;
     bool submitted = false;
     bool rejected = false;
@@ -1045,6 +1055,13 @@ struct Http {
                         return failure(conn, MHD_HTTP_BAD_REQUEST, "invalid Content-Length");
                     }
                 }
+                if (const char* mode = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "head")) {
+                    if (std::string(mode) != "1" && std::string(mode) != "0")
+                        return failure(conn, MHD_HTTP_BAD_REQUEST, "head must be 0 or 1");
+                    entry->head = *mode == '1';
+                    if (entry->head && !scheduler.options().allow_head)
+                        return failure(conn, MHD_HTTP_FORBIDDEN, "head mode is disabled");
+                }
                 entry->upload = url == "/v1/jobs/upload";
                 try {
                     if (entry->upload) {
@@ -1116,7 +1133,7 @@ struct Http {
                     request->file.close();
                     if (!request->file) throw std::runtime_error("uploaded file flush failed");
                     if (!request->bytes) throw std::runtime_error("empty upload");
-                    scheduler.submit(request->id, request->spool, request->priority, request->bytes, true);
+                    scheduler.submit(request->id, request->spool, request->priority, request->bytes, true, request->head);
                     request->submitted = true;
                     return respond(conn, MHD_HTTP_ACCEPTED,
                         scheduler.accepted(request->id).dump());
@@ -1127,7 +1144,7 @@ struct Http {
                 const int priority = number(item, "priority", 0, -1000000, 1000000);
                 const fs::path source = scheduler.approved_path(input);
                 request->staged_folder = scheduler.staging(request->id);
-                scheduler.submit(request->id, source, priority);
+                scheduler.submit(request->id, source, priority, 0, false, request->head);
                 request->submitted = true;
                 return respond(conn, MHD_HTTP_ACCEPTED,
                     scheduler.accepted(request->id).dump());
@@ -1278,6 +1295,7 @@ int main(int argc, char** argv) {
             options.allowed_root = fs::canonical(args.at("--allowed-input-root"));
         else if (server.contains("allowed_input_root"))
             options.allowed_root = fs::canonical(server.at("allowed_input_root").get<std::string>());
+        options.allow_head = server.value("allow_head", true);
         options.host = args.count("--host") ? args.at("--host") : server.value("host", options.host);
         if (options.host != "127.0.0.1" && options.host != "0.0.0.0")
             throw std::runtime_error("--host supports 127.0.0.1 or 0.0.0.0");

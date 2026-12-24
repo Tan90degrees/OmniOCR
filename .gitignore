@@ -76,3 +76,5 @@ __pycache__/
 
 # Optional Java OFD converter build
 tools/ofd-converter/target/
+
+inspector/node_modules/

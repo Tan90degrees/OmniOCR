@@ -81,6 +81,21 @@ curl -X POST 'http://127.0.0.1:8080/v1/jobs/upload?extension=.pdf&priority=100' 
 
 `priority` 为可选整数，范围 -1000000 至 1000000，默认 0，数值越大越优先。
 
+## Head 调试任务
+
+默认请求为 headless。调试时在提交 URL 上加 `head=1`，不是 HTTP HEAD 方法。标记只对本次任务有效，后续轮询、下载、取消和删除沿用任务 ID。可在生产配置 `server.allow_head=false` 拒绝调试请求（403），默认允许显式开启。只接受 0 或 1。
+
+```bash
+curl -X POST 'http://127.0.0.1:8080/v1/jobs/upload?extension=.pdf&head=1' --data-binary @sample.pdf -H 'Content-Type: application/octet-stream'
+curl 'http://127.0.0.1:8080/v1/jobs?head=1' -H 'Content-Type: application/json' -d '{"path":"/data/sample.pdf"}'
+```
+
+调试任务状态和列表包含 `head: true`、`pipeline`（single_stage 或 two_stage）和 `head_omitted`（因图片配额被跳过的数量）。成功后：
+
+- `GET /v1/jobs/{id}/assets/head-page-1.png` 是第 1 页进入模型前的 RGB 页面预览，长边最多 1920 px。按 result.json 的 page、width、height 做比例映射，不使用预览像素作为原始坐标。
+- 仅调试结果强制 schema 2。两阶段已裁剪的 block 在 `extensions["omniocr.head"]` 下给出 width、height、scale、cropper 和可选 asset；内置裁剪器另有实际整数 bounds（原页 xyxy）。图像为旋转、掩膜或高清局部渲染后、识别模型预处理之前的输入。跳过的框没有 crop。GET /v1/jobs/{id}/{asset} 读取 PNG。
+- 调试图片沿用任务鉴权、状态检查和清理逻辑。单图受 max_asset_bytes 约束，每个任务新增 PNG 合计最多 256 MiB，超出时跳过图片。编码临时内存使用 box 预算，预算不足或磁盘写入错误仍可能导致调试任务失败。已有业务 asset 直接复用，不把调试裁剪写进 Markdown。生产任务不增加预览编码、写盘或调试字段。
+
 ## 任务租约
 
 在 `server` 下设置以下字段（v1、v2 相同）。默认关闭，示例服务 `configs/service-demo.json` 显式启用。
