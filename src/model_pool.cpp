@@ -1,3 +1,4 @@
+#include "native_batch.hpp"
 #include "endpoint_concurrency.hpp"
 #include "admission_aimd.hpp"
 #include "memory_budget.hpp"
@@ -25,7 +26,14 @@ std::vector<Json> Model::infer_batch(const std::vector<BatchInput>& inputs) {
 }
 struct ModelRegistry::Impl {
     struct Pool {
+        native_batch::Stats stats;
+        int batch_wait_ms=0;
+        native_batch::Limits limits;
         struct Request {
+            uint64_t pixels=0, bytes=0;
+            const std::atomic<bool>* cancel=current_cancellation;
+            bool cancelled() const { return cancel && cancel->load(std::memory_order_relaxed); }
+            std::chrono::steady_clock::time_point deadline;
             Model::BatchInput input;
             std::chrono::steady_clock::time_point queued_at;
             std::promise<Json> answer;
@@ -89,8 +97,9 @@ struct ModelRegistry::Impl {
         // physical request ceiling; the adaptive window controls token budget.
         std::unique_ptr<InferenceAimd> aimd;
         size_t ceiling() const {
-            return aimd ? aimd->limit() : size_t(visual_scheduler ?
+            const size_t cap=aimd ? aimd->limit() : size_t(visual_scheduler ?
                 std::min(max_concurrent, server_max_seqs) : max_concurrent);
+            return batching ? cap : std::min(cap,limits.items);
         }
         bool adaptive = false;
         int minimum = 1, target = 1, window_ms = 5000, min_samples = 8, cooldown_ms = 3000;
@@ -512,7 +521,11 @@ struct ModelRegistry::Impl {
         }
         Json metrics() {
             std::lock_guard<std::mutex> guard(mutex);
-            return {{"endpoint_group",endpoint_group},{"strategy", endpoint ? "endpoint" : aimd ? "inference_aimd" : adaptive ? "adaptive" : visual_scheduler ? "visual_bucket" : "fixed"},
+            auto batch=stats.metrics(batching,max_batch_size,queue.size(),batching ? inflight : 0,limits);
+            batch["max_batch_wait_ms"]=batch_wait_ms;
+            batch["max_pending_requests"]=max_pending;
+            return {{"batch",std::move(batch)},
+                    {"endpoint_group",endpoint_group},{"strategy", endpoint ? "endpoint" : aimd ? "inference_aimd" : adaptive ? "adaptive" : visual_scheduler ? "visual_bucket" : "fixed"},
                     {"concurrency_limit", ceiling()},
                     {"inference_aimd", aimd ? aimd->metrics() : Json{{"enabled",false}}},
                     {"response_limit_bytes", response_bytes},{"response_peak_bytes",response_peak},
@@ -569,70 +582,142 @@ struct ModelRegistry::Impl {
             ready.notify_all();
             for (auto& worker : workers) worker.join();
         }
+        using Requests = std::vector<std::shared_ptr<Request>>;
+        using Clock = native_batch::Clock;
+
+        // All slots share one FIFO. Form a prefix under the pool lock; never
+        // reserve a partial batch while waiting for another worker to finish.
+        bool take_batch(const Slot& slot, Requests& batch, native_batch::Flush& cause) {
+            using namespace native_batch;
+            std::unique_lock<std::mutex> lock(mutex);
+            for (;;) {
+                ready.wait(lock,[&] {
+                    return (stopping && queue.empty()) ||
+                           (!queue.empty() && stats.active<ceiling() && inflight<limits.items);
+                });
+                if (stopping && queue.empty()) return false;
+                const auto now=Clock::now();
+                const auto& first=queue.front();
+                if (first->cancelled() || now>=first->deadline) {
+                    const bool cancel=first->cancelled();
+                    stats.bytes-=first->bytes;
+                    if (cancel) ++stats.cancelled;
+                    else { ++stats.timeouts; ++acquisition_timeout_total; }
+                    first->answer.set_exception(cancel ? std::make_exception_ptr(Cancelled()) :
+                        std::make_exception_ptr(std::runtime_error("model batch queue acquisition timed out")));
+                    first->started=true;
+                    queue.pop_front();
+                    ready.notify_all();
+                    continue;
+                }
+                const size_t cap=std::min(size_t(slot.batch_size),limits.items-inflight);
+                size_t n=0;
+                uint64_t bytes=0,pixels=0;
+                for (const auto& r:queue) {
+                    if (n==cap || r->bytes>limits.bytes-bytes || r->pixels>limits.pixels-pixels ||
+                        r->cancelled() || now>=r->deadline) break;
+                    bytes+=r->bytes;
+                    pixels+=r->pixels;
+                    ++n;
+                }
+                if (!n) continue; // cancellation raced the prefix scan
+                const auto deadline=first->queued_at+std::chrono::milliseconds(slot.max_wait_ms);
+                if (n==size_t(slot.batch_size)) cause=Flush::Full;
+                else if (n==cap || n<queue.size() || bytes==limits.bytes || pixels==limits.pixels ||
+                         stats.bytes==limits.pending) cause=Flush::Budget;
+                else if (stopping || now>=deadline) cause=Flush::Timeout;
+                else { ready.wait_until(lock,deadline); continue; }
+
+                for (size_t i=0;i<n;++i) {
+                    auto request=std::move(queue.front());
+                    queue.pop_front();
+                    request->started=true;
+                    const auto ms=std::chrono::duration<double,std::milli>(now-request->queued_at).count();
+                    queue_wait_ms_total+=ms;
+                    stats.queue.add(ms);
+                    batch.push_back(std::move(request));
+                }
+                stats.bytes-=bytes;
+                inflight+=n;
+                ++stats.active;
+                stats.peak=std::max(stats.peak,inflight);
+                if (aimd) aimd->active(stats.active);
+                return true;
+            }
+        }
         void batch_worker(size_t index) {
-            const auto profile = slots[index];
-            while (true) {
-                std::vector<std::shared_ptr<Request>> batch;
-                {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    ready.wait(lock, [&] { return stopping || !queue.empty(); });
-                    if (stopping && queue.empty()) return;
-                    while (!stopping && !queue.empty() &&
-                           queue.size() < size_t(profile.batch_size) && profile.max_wait_ms > 0) {
-                        const auto deadline = queue.front()->queued_at + std::chrono::milliseconds(profile.max_wait_ms);
-                        if (ready.wait_until(lock, deadline, [&] {
-                            return stopping || queue.empty() || queue.size() >= size_t(profile.batch_size);
-                        })) continue;
-                        break;
-                    }
-                    if (queue.empty()) continue;
-                    for (size_t i = 0, count = std::min(queue.size(), size_t(profile.batch_size)); i < count; ++i) {
-                        auto request = std::move(queue.front()); queue.pop_front();
-                        request->started = true;
-                        queue_wait_ms_total += std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - request->queued_at).count();
-                        batch.push_back(request);
-                    }
-                    inflight += batch.size();
-                }
+            const auto profile=slots[index];
+            for (;;) {
+                Requests batch;
+                native_batch::Flush cause;
+                if (!take_batch(profile,batch,cause)) return;
                 ready.notify_all();
-                std::vector<Json> responses;
+                std::vector<native_batch::Item> results(batch.size());
                 std::exception_ptr error;
-                bool overloaded = false;
-                const auto backend_start = std::chrono::steady_clock::now();
+                bool overloaded=false, invoked=false;
+                size_t good=0;
+                auto start=Clock::now();
                 try {
-                    std::vector<Model::BatchInput> inputs;
-                    inputs.reserve(batch.size());
-                    for (const auto& request : batch) inputs.push_back(request->input);
-                    auto invoke = [&] { return profile.batch_size == 1
-                        ? std::vector<Json>{models[index]->infer_scored(*inputs[0].image, inputs[0].prompt, inputs[0].score)}
-                        : models[index]->infer_batch(inputs); };
-                    const auto deadline=batch.front()->queued_at+std::chrono::milliseconds(timeout_ms);
-                    responses=endpoint ? endpoint->run(deadline,invoke) : invoke();
-                    if (responses.size() != batch.size())
-                        throw std::runtime_error("batch model returned an incorrect number of results");
+                    BatchCancellationScope cancellation([&] {
+                        return std::all_of(batch.begin(),batch.end(),[](const auto& r){return r->cancelled();});
+                    });
+                    auto invoke=[&] {
+                        throw_if_cancelled();
+                        std::vector<Model::BatchInput> inputs;
+                        inputs.reserve(batch.size());
+                        for (const auto& r:batch) inputs.push_back(r->input);
+                        start=Clock::now();
+                        invoked=true;
+                        if (profile.batch_size==1)
+                            results[0].output=models[index]->infer_scored(*inputs[0].image,inputs[0].prompt,inputs[0].score);
+                        else
+                            native_batch::split(models[index]->infer_batch(inputs),results);
+                        for (size_t i=0;i<batch.size();++i) {
+                            if (batch[i]->cancelled()) results[i].error=std::make_exception_ptr(Cancelled());
+                            if (!results[i].error) ++good;
+                        }
+                        return good;
+                    };
+                    if (endpoint) endpoint->run(batch.front()->deadline,invoke,batch.size(),&good);
+                    else invoke();
                 } catch (const HttpStatusError& e) {
-                    overloaded = e.status == 429 || e.status == 503;
-                    error = std::current_exception();
-                } catch (...) {
-                    error = std::current_exception();
+                    overloaded=e.status==429 || e.status==503;
+                    error=std::current_exception();
+                } catch (const HttpTransportError& e) {
+                    overloaded=e.kind==HttpTransportError::Timeout;
+                    error=std::current_exception();
+                } catch (...) { error=std::current_exception(); }
+                const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                if (error) {
+                    good=0;
+                    note_failure(error,batch.size());
+                    for (auto& result:results) result.error=error;
+                } else {
+                    for (const auto& result:results) if (result.error) note_failure(result.error);
                 }
-                if (error) note_failure(error, batch.size());
-                observe_backend(index, !error, std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - backend_start).count());
+                if (invoked) observe_backend(index,!error,ms);
                 {
                     std::lock_guard<std::mutex> guard(mutex);
-                    inflight -= batch.size();
-                    completed_total += batch.size();
-                    if (error) failed_total += batch.size();
-                    else for (const auto& request : batch)
-                        completed_normalized_work_total += normalized_work(*request->input.image,request->input.prompt);
-                    if (overloaded) overload_total += batch.size();
-                    if (!queue.empty()) pressure_total += batch.size();
+                    inflight-=batch.size();
+                    completed_total+=batch.size();
+                    failed_total+=batch.size()-good;
+                    if (invoked) stats.finish(batch.size(),batch.size()-good,profile.batch_size,cause,ms);
+                    else --stats.active;
+                    if (aimd) {
+                        if (invoked) aimd->complete(good!=0,overloaded,Clock::now(),good);
+                        aimd->active(stats.active);
+                    }
+                    for (size_t i=0;i<batch.size();++i) if (!results[i].error)
+                        completed_normalized_work_total+=normalized_work(*batch[i]->input.image,batch[i]->input.prompt);
+                    if (overloaded) overload_total+=batch.size();
+                    if (!queue.empty()) pressure_total+=batch.size();
                 }
-                for (size_t i = 0; i < batch.size(); ++i)
-                    if (error) batch[i]->answer.set_exception(error);
-                    else batch[i]->answer.set_value(std::move(responses[i]));
+                ready.notify_all();
+                // Do not touch a borrowed image or cancellation token after publishing its result.
+                for (size_t i=0;i<batch.size();++i) {
+                    if (results[i].error) batch[i]->answer.set_exception(results[i].error);
+                    else batch[i]->answer.set_value(std::move(results[i].output));
+                }
             }
         }
         Json infer(const Image& image, const std::string& prompt, std::array<int, 2>* actual_size, std::optional<double> score) {
@@ -649,21 +734,32 @@ struct ModelRegistry::Impl {
                 auto request = std::make_shared<Request>();
                 request->input = {input, prompt, score};
                 request->queued_at = std::chrono::steady_clock::now();
+                request->deadline=request->queued_at+std::chrono::milliseconds(timeout_ms);
+                request->pixels=uint64_t(input->width)*input->height;
+                request->bytes=memory::add(input->rgb.size(),prompt.size());
                 auto result = request->answer.get_future();
                 std::unique_lock<std::mutex> lock(mutex);
-                if (queue.size() >= size_t(max_pending))
+                if (request->pixels>limits.pixels || request->bytes>limits.bytes) {
+                    ++stats.rejected;
+                    throw std::runtime_error("single item exceeds batch budget");
+                }
+                if (queue.size() >= size_t(max_pending) || request->bytes>limits.pending-stats.bytes) {
+                    ++stats.rejected;
                     throw std::runtime_error("model batch queue is full");
+                }
                 queue.push_back(request);
+                stats.bytes+=request->bytes;
                 ready.notify_all();
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                const auto deadline = request->deadline;
                 while (!request->started && !cancellation_requested() &&
                        std::chrono::steady_clock::now() < deadline)
                     ready.wait_until(lock, std::min(deadline,
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
                 if (!request->started) {
                     auto it = std::find(queue.begin(), queue.end(), request);
-                    if (it != queue.end()) queue.erase(it);
-                    if (!cancellation_requested()) ++acquisition_timeout_total;
+                    if (it != queue.end()) { stats.bytes-=request->bytes; queue.erase(it); }
+                    if (!cancellation_requested()) { ++acquisition_timeout_total; ++stats.timeouts; }
+                    else ++stats.cancelled;
                     lock.unlock(); ready.notify_all();
                     throw_if_cancelled();
                     throw std::runtime_error("model batch queue acquisition timed out");
@@ -897,6 +993,12 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory, const Jso
         pool->timeout_ms = config.value("acquire_timeout_ms", 60000);
         const int default_batch = config.value("batch_size", 1);
         const int default_wait = config.value("max_batch_wait_ms", 5);
+        pool->limits.items=config.value("max_inflight_items",size_t(16384));
+        pool->limits.pixels=config.value("max_batch_pixels",UINT64_MAX);
+        pool->limits.bytes=config.value("max_batch_bytes",UINT64_MAX);
+        pool->limits.pending=config.value("max_pending_bytes",UINT64_MAX);
+        if (!pool->limits.items || !pool->limits.pixels || !pool->limits.bytes || !pool->limits.pending)
+            throw std::runtime_error("invalid batch budget: "+id);
         pool->max_pending = config.value("max_pending_requests", 256);
         if (config.contains("input_resize")) {
             pool->input_resize_enabled = true;
@@ -1022,6 +1124,7 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory, const Jso
             if (batch < 1 || batch > 128 || wait < 0 || wait > 1000 ||
                 (batch > 1 && wait >= pool->timeout_ms) || pool->max_pending < batch)
                 throw std::runtime_error("invalid instance batch settings for " + id);
+            pool->batch_wait_ms=std::max(pool->batch_wait_ms,wait);
             pool->slots.push_back({batch, wait});
             pool->batching |= batch > 1;
             pool->max_batch_size = std::max(pool->max_batch_size, batch);
@@ -1040,8 +1143,8 @@ ModelRegistry::ModelRegistry(const Json& models, ModelFactory factory, const Jso
             if (i < pool->max_concurrent) pool->available.push_back(size_t(i));
         }
         if (config.value("inference_aimd", Json::object()).value("enabled", false)) {
-            if (pool->adaptive || pool->batching || pool->workspace != Impl::Pool::Workspace::Http)
-                throw std::runtime_error("inference_aimd requires scalar HTTP without adaptive_concurrency");
+            if (pool->adaptive || pool->workspace != Impl::Pool::Workspace::Http)
+                throw std::runtime_error("inference_aimd requires HTTP without adaptive_concurrency");
             pool->aimd = std::make_unique<InferenceAimd>(
                 InferenceAimd::Settings(config.at("inference_aimd"), pool->ceiling()));
         }

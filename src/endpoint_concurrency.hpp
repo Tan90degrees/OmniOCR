@@ -20,10 +20,14 @@ public:
         for (const auto& [name,g]:groups.items()) {
             if (name.empty() || !g.is_object()) throw std::runtime_error("invalid endpoint group");
             for (const auto& [key,_]:g.items())
-                if (key!="endpoints" && key!="max_concurrent_requests" && key!="inference_aimd")
+                if (key!="endpoints" && key!="max_concurrent_requests" && key!="max_inflight_items" && key!="inference_aimd")
                     throw std::runtime_error("unknown endpoint group key: "+key);
             const auto& cap=g.at("max_concurrent_requests");
             if (!cap.is_number_integer() || cap<1 || cap>128) throw std::runtime_error("invalid endpoint concurrency limit");
+            if (g.contains("max_inflight_items")) {
+                const auto& n=g.at("max_inflight_items");
+                if (!n.is_number_integer() || n<1 || n>16384) throw std::runtime_error("invalid endpoint item limit");
+            }
             const auto& urls=g.at("endpoints");
             if (!urls.is_array() || urls.empty()) throw std::runtime_error("missing endpoints in "+name);
             for (const auto& item:urls) {
@@ -49,6 +53,8 @@ public:
     static Json override_model(Json model,const Json& group) {
         model.erase("adaptive_concurrency");
         model.erase("inference_aimd");
+        model.erase("max_inflight_items");
+        if (group.contains("max_inflight_items")) model["max_inflight_items"]=group.at("max_inflight_items");
         const int cap=group.at("max_concurrent_requests").get<int>();
         model["max_concurrent_requests"]=cap;
         if (model.contains("instance_overrides") && model.at("instance_overrides").is_array()) {
@@ -62,7 +68,9 @@ public:
 // One gate per named group per registry. Wait without holding a model pool lock.
 class EndpointGate {
     using Clock=std::chrono::steady_clock;
-    const size_t maximum_;
+    const size_t maximum_, item_cap_;
+    size_t items_=0, peak_items_=0;
+    uint64_t completed_items_=0, failed_items_=0;
     std::unique_ptr<InferenceAimd> aimd_;
     std::mutex mutex_;
     std::condition_variable ready_;
@@ -70,7 +78,8 @@ class EndpointGate {
     uint64_t ticket_=0, completed_=0, failed_=0, timeouts_=0;
     size_t active_=0, peak_=0;
     size_t limit() const { return aimd_ ? aimd_->limit() : maximum_; }
-    void acquire(Clock::time_point deadline) {
+    void acquire(Clock::time_point deadline, size_t items) {
+        if (!items || items>item_cap_) throw std::runtime_error("invalid endpoint batch size");
         std::unique_lock<std::mutex> lock(mutex_);
         const auto id=ticket_++;
         queue_.push_back(id);
@@ -82,7 +91,7 @@ class EndpointGate {
                     ++timeouts_;
                     throw std::runtime_error("endpoint acquisition timed out");
                 }
-                if (queue_.front()==id && active_<limit()) break;
+                if (queue_.front()==id && active_<limit() && items<=item_cap_-items_) break;
                 ready_.wait_until(lock,std::min(deadline,now+std::chrono::milliseconds(20)));
             }
         } catch (...) {
@@ -92,22 +101,28 @@ class EndpointGate {
         }
         queue_.pop_front();
         peak_=std::max(peak_,++active_);
+        items_+=items;
+        peak_items_=std::max(peak_items_,items_);
         if (aimd_) aimd_->active(active_);
         if (active_<limit()) ready_.notify_all();
     }
-    void release(bool success,bool overloaded) {
+    void release(size_t items,size_t good,bool overloaded) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++completed_;
-        if (!success) ++failed_;
+        if (!good) ++failed_;
+        items_-=items;
+        completed_items_+=items;
+        failed_items_+=items-good;
         --active_;
         if (aimd_) {
-            aimd_->complete(success,overloaded);
+            aimd_->complete(good!=0,overloaded,Clock::now(),good);
             aimd_->active(active_);
         }
         ready_.notify_all();
     }
 public:
-    explicit EndpointGate(const Json& group) : maximum_(group.at("max_concurrent_requests").get<size_t>()) {
+    explicit EndpointGate(const Json& group) : maximum_(group.at("max_concurrent_requests").get<size_t>()),
+        item_cap_(group.value("max_inflight_items",size_t(16384))) {
         const auto settings=group.value("inference_aimd",Json::object());
         if (settings.value("enabled",false))
             aimd_=std::make_unique<InferenceAimd>(InferenceAimd::Settings(settings,maximum_));
@@ -115,21 +130,24 @@ public:
     Json metrics() {
         std::lock_guard<std::mutex> lock(mutex_);
         return {{"max_concurrency",maximum_},{"concurrency_limit",limit()},{"inflight",active_},
+            {"max_inflight_items",item_cap_},{"inflight_items",items_},{"peak_inflight_items",peak_items_},
+            {"completed_items_total",completed_items_},{"failed_items_total",failed_items_},
             {"peak_inflight",peak_},{"queued",queue_.size()},{"completed_total",completed_},
             {"failed_total",failed_},{"acquisition_timeout_total",timeouts_},
             {"inference_aimd",aimd_ ? aimd_->metrics() : Json{{"enabled",false}}}};
     }
     template<class Call>
-    auto run(Clock::time_point deadline,Call call) {
-        acquire(deadline);
+    auto run(Clock::time_point deadline,Call call,size_t items=1,const size_t* good=nullptr) {
+        acquire(deadline,items);
         struct Lease {
             EndpointGate& gate;
-            bool success=false,overloaded=false;
-            ~Lease() { gate.release(success,overloaded); }
-        } lease{*this};
+            size_t items, good=0;
+            bool overloaded=false;
+            ~Lease() { gate.release(items,good,overloaded); }
+        } lease{*this,items};
         try {
             auto result=call();
-            lease.success=true;
+            lease.good=good ? *good : items;
             return result;
         } catch (const HttpStatusError& e) {
             lease.overloaded=e.status==429 || e.status==503;

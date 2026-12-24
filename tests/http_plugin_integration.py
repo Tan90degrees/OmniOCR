@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -18,7 +19,10 @@ class Vendor(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def do_POST(self):
-        items = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['instances']
+        payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        items = payload['instances']
+        if self.path == '/mixed':
+            assert payload['parameters'] == {'temperature': 0, 'max_tokens': 4096}
         assert self.headers['X-Tenant'] == 'demo'
         assert self.headers['Authorization'] == 'Bearer test-only'
         assert all(base64.b64decode(v['png']).startswith(b'\x89PNG') for v in items)
@@ -31,6 +35,15 @@ class Vendor(BaseHTTPRequestHandler):
             else:
                 assert item['detector_score'] == score
         response = {'predictions': results}
+        if self.path == '/recover' and self.server.slow:
+            self.server.slow = False
+            time.sleep(1.5)
+        if self.path == '/mixed':
+            for i, (result, item) in enumerate(zip(results, items)):
+                result.update(index=i, usage={'total_tokens': 11, 'completion_tokens': 3})
+                if item['instruction'] == 'title':
+                    result['finish_reason'] = 'length'
+            results.reverse()
         if self.path == '/short':
             response['finish_reason'] = 'length'
         if self.server.usage:
@@ -39,7 +52,11 @@ class Vendor(BaseHTTPRequestHandler):
         self.send_response(429 if self.path == '/busy' else 200)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            if self.path != '/recover':
+                raise
 
 
 def run(cli, rest, root, http):
@@ -109,6 +126,36 @@ def run(cli, rest, root, http):
         assert finished(url, job)['status'] == 'succeeded'
         stats = request(url, '/v1/metrics')[1]['models']['ocr']
         assert stats['usage_samples_total'] == 1 and stats['actual_completion_tokens_total'] == 12, stats
+    model.pop('batch_endpoint')
+    model.update(endpoint=endpoint+'/mixed', parameters={'temperature': 0, 'max_tokens': 4096},
+                 inference_aimd={'enabled': True, 'initial_concurrency': 1})
+    config['execution']['on_error'] = 'record'
+    http.usage = False
+    with server(rest, root, config) as url:
+        job = submit(url, image)
+        assert finished(url, job)['status'] == 'succeeded'
+        blocks = read_result(url, job)
+        assert blocks[0]['text'] == 'read:text' and not blocks[0]['error'], blocks
+        assert 'truncated' in blocks[1]['error'], blocks
+        assert http.calls[-1][:2] == ('/mixed', 2)
+        stats = request(url, '/v1/metrics')[1]['models']['ocr']
+        batch = stats['batch']
+        assert stats['actual_completion_tokens_total'] == 6 and stats['failed_total'] == 1, stats
+        assert batch['partial_failed_batches_total'] == 1 and batch['failed_batches_total'] == 0
+        assert batch['batch_items_total'] == 2 and batch['avg_batch_size'] == 2
+        assert batch['inflight_items'] == batch['queued_bytes'] == 0
+    http.slow = True
+    model.update(endpoint=endpoint+'/recover', timeout_seconds=1, max_concurrent_requests=2,
+                 inference_aimd={'enabled': True, 'initial_concurrency': 2})
+    with server(rest, root, config) as url:
+        for failing in [True, False]:
+            job = submit(url, image)
+            assert finished(url, job)['status'] == 'succeeded'
+            blocks = read_result(url, job)
+            assert all(bool(b['error']) == failing for b in blocks), blocks
+        stats = request(url, '/v1/metrics')[1]['models']['ocr']
+        assert stats['batch']['failed_batches_total'] == 1 and stats['failure_counts']['http_timeout'] == 2, stats
+        assert stats['concurrency_limit'] == 1 and stats['batch']['inflight_items'] == 0, stats
     print('PASS: HTTP plugin single/batch, headers, validation, status errors and REST keepalive')
 
 
