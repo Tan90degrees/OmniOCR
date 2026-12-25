@@ -58,6 +58,9 @@ void test_pipeline() {
     const auto metrics=pipeline.recognition_metrics();
     expect(metrics.at("completed_total")==12&&metrics.at("admitted")==0&&metrics.at("admitted_bytes")==0&&
         metrics.at("peak_admitted_bytes")==2400&&metrics.at("peak_admitted")<=4,"async bounds cover queued and running crops");
+    c["execution"]["async_recognition"].erase("workers");
+    Pipeline automatic(c);
+    expect(automatic.recognition_metrics()["workers"]==4,"duplicate labels or layout inflated workers");
     for(const auto& invalid:{Json{{"workers",0}},Json{{"max_bytes",-1}},Json{{"max_requests",1.5}},Json{{"enabled",1}}}){
         c["execution"]["async_recognition"]=invalid;
         throws([&]{validate_config(c);});

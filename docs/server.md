@@ -198,7 +198,7 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 |---|---:|---|
 | `input_bytes` | 2 GiB | 全局转换和元数据探测 |
 | `page_bytes` | 2 GiB | 全局渲染、解码、就绪页、版面与正在识别的原页 |
-| `box_bytes` | 4 GiB | 全局裁剪、旋转、图像编码和 OCR 请求工作区，包含等待模型的 BOX |
+| `box_bytes` | 4 GiB | 全局裁剪、旋转、图像编码和 OCR 请求工作区，包括排队图片和执行工作区 |
 | `result_bytes` | 512 MiB | 全局已产生和收集中的结果数据 |
 | `finalize_bytes` | 1 GiB | 全局跨页合并、JSON 和 Markdown 生成工作区 |
 | `max_page_bytes_per_file` / `max_box_bytes_per_file` | 对应阶段全局上限 | 单文件的页面和 BOX 字节上限，可单独收紧 |
@@ -211,6 +211,8 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 页面预算在调用渲染器或分配像素缓冲前预留，按 PDF 页尺寸、DPI、缩放上限或图片实际宽高计算。PDFium 仅在获得配额后按指定尺寸渲染，直接传回固定长度 RGB。渲染临时区在移交页面时归还；版面结束归还版面工作区，原页配额直到该页 OCR 完成才归还。BOX 按裁剪和旋转后的尺寸，以及每个备选模型的实际 `input_resize` 计算，计入 PNG、Base64、HTTP 响应或本地张量工作区。可用 `models.<id>.memory_workspace_bytes` 加上实测的单请求 Host 临时内存。BOX 和页面工作线程数仍是并发的硬上限，阶段配额会随任务大小进一步收紧并发。
 
 单次申请超过阶段容量会立即失败。临时不足会等待至超时；取消会退出等待并在对应分配释放后归还配额。结果额度不足时会直接使任务失败，以避免文件各自持有部分结果并互相等待。跨页合并和序列化使用独立配额，因此可以释放已经占满的结果区。
+
+异步识别的普通裁剪入队只计 RGB，识别线程取出后才申请候选中最大的工作区，直到解码结束。等待模型槽位时仍持有工作区。全局与文件预算各自为最大待执行工作区保留余量，避免队列挤满导致无法执行；不放宽单项峰值和 BOX 数量上限。旋转、保存、head、高清重渲染及同步模式仍预留完整峰值。`memory_budget.stages.box` 中 `deferred_count` 是等待工作区的裁剪数（含尚在准备的），`execution_bytes` 是已转入执行的工作区字节，`workspace_headroom_bytes` 是最大待执行工作区，并非额外计费。预算不是 RSS。
 
 `GET /v1/metrics` 的 `memory_budget` 显示全局和各阶段的 `bytes`、`peak_bytes`、`limit_bytes`、`leases`、`waiting`、`waited_total`、`rejected_total` 及最大的单次申请 `largest_request_bytes`（包括拒绝的申请）。`GET /v1/jobs/<id>` 在启用时返回同样口径的文件级指标，以及源文件字节、ZIP 声明解压字节和已探测页数。文件总峰值用于看实际同时持有的配额；不能用各阶段峰值相加代替它。
 

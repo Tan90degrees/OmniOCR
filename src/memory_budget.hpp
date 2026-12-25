@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <set>
 
 namespace omniocr {
 namespace memory {
@@ -18,6 +19,9 @@ inline uint64_t mul(uint64_t a, uint64_t b) {
 }
 struct LimitError final : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Usage {
+    std::multiset<uint64_t> deferred;
+    uint64_t executing=0;
+    uint64_t headroom() const { return deferred.empty()?0:*deferred.rbegin(); }
     uint64_t bytes = 0, peak = 0, largest_request = 0;
     uint64_t leases = 0, waiting = 0, waited = 0, rejected = 0;
 };
@@ -35,7 +39,7 @@ class MemoryLease {
     memory::Budget* owner_ = nullptr;
     std::shared_ptr<memory::File> file_;
     memory::Stage stage_ = memory::input;
-    uint64_t bytes_ = 0;
+    uint64_t bytes_ = 0, deferred_ = 0, executing_ = 0;
     MemoryLease(memory::Budget* owner, const std::shared_ptr<memory::File>& file,
                 memory::Stage stage, uint64_t bytes)
         : owner_(owner), file_(file), stage_(stage), bytes_(bytes) {}
@@ -52,6 +56,8 @@ public:
     uint64_t bytes() const { return bytes_; }
     void shrink(uint64_t bytes);
     void retain(uint64_t extra);
+    MemoryLease reserve_crop(uint64_t resident,uint64_t workspace) const;
+    void begin_execution();
 };
 
 namespace memory {
@@ -67,7 +73,8 @@ class Budget {
     uint64_t used_ = 0, peak_ = 0, global_overloads_ = 0, global_waiters_ = 0;
 
     static Json status(const Usage& u) {
-        return {{"bytes", u.bytes}, {"peak_bytes", u.peak}, {"leases", u.leases},
+        return {{"execution_bytes",u.executing},{"deferred_count",u.deferred.size()},
+                {"workspace_headroom_bytes",u.headroom()},{"bytes", u.bytes}, {"peak_bytes", u.peak}, {"leases", u.leases},
                 {"largest_request_bytes", u.largest_request}, {"waiting", u.waiting}, {"waited_total", u.waited}, {"rejected_total", u.rejected}};
     }
     void observe(File& file, Stage stage, uint64_t bytes) {
@@ -103,7 +110,11 @@ class Budget {
         auto& f = *lease.file_;
         for (auto* u : {&usage_[lease.stage_], &f.usage[lease.stage_]}) {
             u->bytes -= delta;
-            if (close) --u->leases;
+            if (close) {
+                --u->leases;
+                if (lease.deferred_) u->deferred.erase(u->deferred.find(lease.deferred_));
+                u->executing-=lease.executing_;
+            }
         }
         used_ -= delta;
         f.bytes -= delta;
@@ -136,25 +147,37 @@ public:
                   j.value("finalize_bytes", 1024 * MiB)},
           page_per_file_(std::min(limits_[page], j.value("max_page_bytes_per_file", limits_[page]))),
           box_per_file_(std::min(limits_[box], j.value("max_box_bytes_per_file", limits_[box]))) {}
-    MemoryLease acquire(const std::shared_ptr<File>& file, Stage stage, uint64_t bytes) {
+    // Queued crops own their RGB. Protect room for the largest pending
+    // workspace, including across files. Running work will return its
+    // scratch independently, so it can temporarily use that headroom.
+    MemoryLease acquire(const std::shared_ptr<File>& file, Stage stage, uint64_t bytes,
+                        uint64_t deferred=0, MemoryLease* promote=nullptr) {
         throw_if_cancelled();
         std::unique_lock<std::mutex> lock(mutex_);
         auto& total = usage_[stage];
         auto& local = file->usage[stage];
-        observe(*file, stage, bytes);
-        if (bytes > limits_[stage]) reject(*file, stage, "request exceeds stage byte limit");
-        if (bytes > file_limit(stage)) reject(*file, stage, "request exceeds file stage byte limit");
+        if (!promote) observe(*file, stage, add(bytes,deferred));
+        if (deferred>limits_[stage] || bytes>limits_[stage]-deferred)
+            reject(*file,stage,"request exceeds stage byte limit");
+        if (deferred>file_limit(stage) || bytes>file_limit(stage)-deferred)
+            reject(*file,stage,"request exceeds file stage byte limit");
+
         if (stage == result && bytes != 0) throw std::logic_error("result leases must start empty");
+        const auto room = [&](const Usage& u,uint64_t limit) {
+            if (bytes>limit-u.bytes) return false;
+            return promote || stage!=box ||
+                std::max(deferred,u.headroom()) <= limit-u.bytes-bytes+u.executing;
+        };
         const auto fits = [&] {
-            return bytes <= limits_[stage] - total.bytes && bytes <= file_limit(stage) - local.bytes &&
+            return room(total,limits_[stage]) && room(local,file_limit(stage)) &&
                 (stage != page || local.leases < pages_per_file_) &&
-                (stage != box || local.leases < boxes_per_file_);
+                (stage != box || promote || local.leases < boxes_per_file_);
         };
         if (!fits()) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
             ++total.waiting; ++local.waiting; ++total.waited; ++local.waited;
             while (!fits() && !cancellation_requested() && std::chrono::steady_clock::now() < deadline) {
-                const bool global = bytes > limits_[stage] - total.bytes;
+                const bool global = !room(total,limits_[stage]);
                 if (global) ++global_waiters_;
                 cv_.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
                 if (global) --global_waiters_;
@@ -162,14 +185,32 @@ public:
             --total.waiting; --local.waiting;
             throw_if_cancelled();
             if (!fits()) {
-                if (bytes > limits_[stage] - total.bytes) ++global_overloads_;
+                if (!room(total,limits_[stage])) ++global_overloads_;
                 reject(*file, stage, "wait timed out");
             }
         }
         throw_if_cancelled();
+        if (promote) {
+            for (auto* u:{&total,&local}) {
+                u->deferred.erase(u->deferred.find(bytes));
+                u->executing+=bytes;
+            }
+            charge(*file,stage,bytes);
+            promote->bytes_+=bytes;
+            promote->executing_=bytes;
+            promote->deferred_=0;
+            return {};
+        }
+        if (deferred) {
+            auto it=total.deferred.insert(deferred);
+            try { local.deferred.insert(deferred); }
+            catch (...) { total.deferred.erase(it); throw; }
+        }
         charge(*file, stage, bytes);
         ++total.leases; ++local.leases;
-        return MemoryLease(this, file, stage, bytes);
+        MemoryLease lease(this,file,stage,bytes);
+        lease.deferred_=deferred;
+        return lease;
     }
     void set_source(File& file, uint64_t size, uint64_t expanded) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -222,6 +263,8 @@ inline MemoryLease& MemoryLease::operator=(MemoryLease&& other) noexcept {
         file_ = std::move(other.file_);
         stage_ = other.stage_;
         bytes_ = other.bytes_;
+        deferred_=other.deferred_;
+        executing_=other.executing_;
         other.owner_ = nullptr;
     }
     return *this;
@@ -229,6 +272,12 @@ inline MemoryLease& MemoryLease::operator=(MemoryLease&& other) noexcept {
 inline MemoryLease::~MemoryLease() { if (owner_) owner_->release(*this, 0, true); }
 inline MemoryLease MemoryLease::reserve(memory::Stage stage, uint64_t bytes) const {
     return owner_ ? owner_->acquire(file_, stage, bytes) : MemoryLease{};
+}
+inline MemoryLease MemoryLease::reserve_crop(uint64_t resident,uint64_t workspace) const {
+    return owner_ ? owner_->acquire(file_,memory::box,resident,workspace) : MemoryLease{};
+}
+inline void MemoryLease::begin_execution() {
+    if (owner_ && deferred_) owner_->acquire(file_,memory::box,deferred_,0,this);
 }
 inline void MemoryLease::require_at_least(uint64_t bytes) const {
     if (owner_ && bytes > bytes_) throw memory::LimitError("decoded page exceeds its memory reservation");
