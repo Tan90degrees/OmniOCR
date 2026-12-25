@@ -47,7 +47,7 @@ struct ModelRegistry::Impl {
         std::deque<size_t> available;
         std::deque<std::shared_ptr<Request>> queue;
         struct ScalarWaiter {
-            uint64_t ticket; size_t tokens; int bypasses = 0;
+            uint64_t ticket; size_t tokens; std::condition_variable* signal; int bypasses = 0;
             size_t visual = 0, prefill = 0, bucket = 0, dynamic_bucket = 0;
             std::chrono::steady_clock::time_point queued_at{};
         };
@@ -368,6 +368,13 @@ struct ModelRegistry::Impl {
                    (!inflight || (tokens <= current_token_budget &&
                                    inflight_tokens <= current_token_budget - tokens));
         }
+        // Called under mutex. Only FIFO has a known successor; token and
+        // visual scheduling may select a different ticket on each wake.
+        void wake_scalar() {
+            if (scalar_queue.empty() || available.empty() || inflight>=ceiling()) return;
+            if (adaptive || visual_scheduler) ready.notify_all();
+            else scalar_queue.front().signal->notify_one();
+        }
         uint64_t next_admissible() {
             if (inflight >= ceiling() || scalar_queue.empty() || available.empty()) return std::numeric_limits<uint64_t>::max();
             if (visual_scheduler) {
@@ -607,7 +614,6 @@ struct ModelRegistry::Impl {
                         std::make_exception_ptr(std::runtime_error("model batch queue acquisition timed out")));
                     first->started=true;
                     queue.pop_front();
-                    ready.notify_all();
                     continue;
                 }
                 const size_t cap=std::min(size_t(slot.batch_size),limits.items-inflight);
@@ -642,6 +648,8 @@ struct ModelRegistry::Impl {
                 ++stats.active;
                 stats.peak=std::max(stats.peak,inflight);
                 if (aimd) aimd->active(stats.active);
+                if (stopping) ready.notify_all();
+                else if (!queue.empty()) ready.notify_one();
                 return true;
             }
         }
@@ -651,7 +659,6 @@ struct ModelRegistry::Impl {
                 Requests batch;
                 native_batch::Flush cause;
                 if (!take_batch(profile,batch,cause)) return;
-                ready.notify_all();
                 std::vector<native_batch::Item> results(batch.size());
                 std::exception_ptr error;
                 bool overloaded=false, invoked=false;
@@ -712,7 +719,7 @@ struct ModelRegistry::Impl {
                     if (overloaded) overload_total+=batch.size();
                     if (!queue.empty()) pressure_total+=batch.size();
                 }
-                ready.notify_all();
+                ready.notify_one();
                 // Do not touch a borrowed image or cancellation token after publishing its result.
                 for (size_t i=0;i<batch.size();++i) {
                     if (results[i].error) batch[i]->answer.set_exception(results[i].error);
@@ -749,22 +756,29 @@ struct ModelRegistry::Impl {
                 }
                 queue.push_back(request);
                 stats.bytes+=request->bytes;
-                ready.notify_all();
-                const auto deadline = request->deadline;
-                while (!request->started && !cancellation_requested() &&
-                       std::chrono::steady_clock::now() < deadline)
-                    ready.wait_until(lock, std::min(deadline,
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
-                if (!request->started) {
-                    auto it = std::find(queue.begin(), queue.end(), request);
-                    if (it != queue.end()) { stats.bytes-=request->bytes; queue.erase(it); }
-                    if (!cancellation_requested()) { ++acquisition_timeout_total; ++stats.timeouts; }
-                    else ++stats.cancelled;
-                    lock.unlock(); ready.notify_all();
-                    throw_if_cancelled();
-                    throw std::runtime_error("model batch queue acquisition timed out");
-                }
                 lock.unlock();
+                ready.notify_one();
+                // Wait on our own result, not the workers' queue. Only take
+                // the pool lock again to withdraw a still-queued request.
+                for (;;) {
+                    auto now=Clock::now();
+                    if (cancellation_requested() || now>=request->deadline) {
+                        lock.lock();
+                        if (request->started) { lock.unlock(); break; }
+                        auto it=std::find(queue.begin(),queue.end(),request);
+                        stats.bytes-=request->bytes;
+                        queue.erase(it);
+                        if (cancellation_requested()) ++stats.cancelled;
+                        else { ++acquisition_timeout_total; ++stats.timeouts; }
+                        lock.unlock();
+                        ready.notify_one();
+                        throw_if_cancelled();
+                        throw std::runtime_error("model batch queue acquisition timed out");
+                    }
+                    auto wake=request->cancel ? std::min(request->deadline,now+std::chrono::milliseconds(20))
+                                              : request->deadline;
+                    if (result.wait_until(wake)==std::future_status::ready) break;
+                }
                 auto response = result.get(); // Worker still owns the input image until this returns.
                 throw_if_cancelled();
                 return response;
@@ -787,7 +801,9 @@ struct ModelRegistry::Impl {
             const size_t tokens = adaptive ? estimate_tokens(*input, prompt) : 0;
             const size_t work = adaptive ? normalized_work(*input, prompt) : 0;
             const auto queued_at = std::chrono::steady_clock::now();
-            ScalarWaiter waiter{ticket, tokens};
+            std::condition_variable turn;
+            auto& signal = adaptive || visual_scheduler ? ready : turn;
+            ScalarWaiter waiter{ticket, tokens, &signal};
             if (visual_scheduler) {
                 waiter.visual = visual_cost(*input);
                 waiter.prefill = size_t(prompt_overhead) + (prompt.size() + 3) / 4 + waiter.visual;
@@ -816,14 +832,15 @@ struct ModelRegistry::Impl {
                     wake = std::min(wake, scalar_queue.front().queued_at +
                         std::chrono::milliseconds(visual_wait_ms));
                 }
-                ready.wait_until(lock, wake);
+                signal.wait_until(lock, wake);
             }
             if (next_admissible() != ticket || cancellation_requested()) {
                 if (!cancellation_requested()) ++acquisition_timeout_total;
                 dispatch_wave.erase(std::remove(dispatch_wave.begin(), dispatch_wave.end(), ticket), dispatch_wave.end());
                 scalar_queue.erase(std::find_if(scalar_queue.begin(), scalar_queue.end(),
                     [&](const ScalarWaiter& waiter) { return waiter.ticket == ticket; }));
-                lock.unlock(); ready.notify_all();
+                wake_scalar();
+                lock.unlock();
                 throw_if_cancelled();
                 throw std::runtime_error("model instance acquisition timed out");
             }
@@ -851,8 +868,8 @@ struct ModelRegistry::Impl {
                 peak_inflight_visual_tokens = std::max(peak_inflight_visual_tokens, inflight_visual_tokens);
             }
             const auto epoch = control_epoch;
+            wake_scalar();
             lock.unlock();
-            ready.notify_all();
             // Returning a lease is exception safe. No instance is used concurrently.
             struct Lease {
                 Pool& pool; size_t index, visual;
@@ -876,8 +893,9 @@ struct ModelRegistry::Impl {
                           else pool.completed_normalized_work_total += work;
                           if (overloaded) ++pool.overload_total;
                           if (!pool.scalar_queue.empty()) ++pool.pressure_total;
-                      } }
-                    pool.ready.notify_all();
+                      }
+                      pool.wake_scalar();
+                    }
                 }
             } lease{*this, index, waiter.visual};
             struct Observation {

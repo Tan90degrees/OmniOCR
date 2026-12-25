@@ -73,16 +73,18 @@ class EndpointGate {
     uint64_t completed_items_=0, failed_items_=0;
     std::unique_ptr<InferenceAimd> aimd_;
     std::mutex mutex_;
-    std::condition_variable ready_;
-    std::deque<uint64_t> queue_;
-    uint64_t ticket_=0, completed_=0, failed_=0, timeouts_=0;
+    std::deque<std::condition_variable*> queue_;
+    void wake_front() {
+        if (!queue_.empty() && active_<limit()) queue_.front()->notify_one();
+    }
+    uint64_t completed_=0, failed_=0, timeouts_=0;
     size_t active_=0, peak_=0;
     size_t limit() const { return aimd_ ? aimd_->limit() : maximum_; }
     void acquire(Clock::time_point deadline, size_t items) {
         if (!items || items>item_cap_) throw std::runtime_error("invalid endpoint batch size");
         std::unique_lock<std::mutex> lock(mutex_);
-        const auto id=ticket_++;
-        queue_.push_back(id);
+        std::condition_variable turn;
+        queue_.push_back(&turn);
         try {
             for (;;) {
                 throw_if_cancelled();
@@ -91,12 +93,12 @@ class EndpointGate {
                     ++timeouts_;
                     throw std::runtime_error("endpoint acquisition timed out");
                 }
-                if (queue_.front()==id && active_<limit() && items<=item_cap_-items_) break;
-                ready_.wait_until(lock,std::min(deadline,now+std::chrono::milliseconds(20)));
+                if (queue_.front()==&turn && active_<limit() && items<=item_cap_-items_) break;
+                turn.wait_until(lock,std::min(deadline,now+std::chrono::milliseconds(20)));
             }
         } catch (...) {
-            queue_.erase(std::find(queue_.begin(),queue_.end(),id));
-            ready_.notify_all();
+            queue_.erase(std::find(queue_.begin(),queue_.end(),&turn));
+            wake_front();
             throw;
         }
         queue_.pop_front();
@@ -104,7 +106,7 @@ class EndpointGate {
         items_+=items;
         peak_items_=std::max(peak_items_,items_);
         if (aimd_) aimd_->active(active_);
-        if (active_<limit()) ready_.notify_all();
+        wake_front();
     }
     void release(size_t items,size_t good,bool overloaded) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -118,7 +120,7 @@ class EndpointGate {
             aimd_->complete(good!=0,overloaded,Clock::now(),good);
             aimd_->active(active_);
         }
-        ready_.notify_all();
+        wake_front();
     }
 public:
     explicit EndpointGate(const Json& group) : maximum_(group.at("max_concurrent_requests").get<size_t>()),
