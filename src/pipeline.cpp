@@ -85,10 +85,15 @@ Pipeline::Pipeline(Json config, ModelFactory factory) : config_(normalize_config
             recognition_stages_.emplace(type, recognition_stages(route));
     models_ = std::make_unique<ModelRegistry>(config_.at("models"), std::move(factory),
         config_.value("endpoint_concurrency",Json::object()));
-    const auto settings = config_.value("execution", Json::object())
+    auto settings = config_.value("execution", Json::object())
         .value("async_recognition", Json::object());
-    if (settings.value("enabled", false))
+    if (settings.value("enabled", false) && !recognition_stages_.empty()) {
+        if (!settings.contains("workers")) {
+            const auto count=models_->recognition_capacity(recognition_stages_);
+            settings["workers"]=std::min({count,size_t(128),settings.value("max_requests",size_t(256))});
+        }
         recognition_pool_ = std::make_unique<RecognitionTaskPool>(settings);
+    }
 }
 Pipeline::~Pipeline() = default;
 Json Pipeline::recognition_metrics() {
@@ -260,6 +265,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                     uint64_t scratch = region.box.rotation ? base : 0;
                     if (head || action == "image" || route->value("save_crop", false))
                         scratch = std::max(scratch, add(mul(pixels, 32), 3 * MiB));
+                    const bool defer=recognition_pool_ && stages && !scratch && factor==1;
                     if (stages) for (const auto& stage : *stages)
                         scratch = std::max(scratch, stage_workspace(*models_, stage, shape,
                             stage.value("prompt", "Text Recognition:")));
@@ -268,7 +274,8 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                             .value("pdf_base_bytes",32*MiB);
                         scratch=std::max(scratch,add(add(pdf_base,mul(source_bytes,2)),mul(pixels,12)));
                     }
-                    crop_budget = budget->reserve(box, add(base, scratch));
+                    crop_budget = defer ? budget->reserve_crop(base,scratch)
+                                        : budget->reserve(box,add(base,scratch));
                 }
                 std::optional<Image> hd;
                 if (factor>1) hd=render_region(source,document,number,image.width,image.height,rect_px,factor);
@@ -302,6 +309,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                         CancellationScope recognition_scope(cancel.get());
                         throw_if_cancelled();
                         if (stop.load()) throw Cancelled();
+                        owned->memory.begin_execution();
                         auto& region = page.regions[i];
                         std::string failures;
                         bool recognized = false;

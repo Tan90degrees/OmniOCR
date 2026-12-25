@@ -139,7 +139,10 @@ def run(binary):
                 assert live['pages_total'] == 3 and live['stages']['page']['leases'] == 1, live
                 assert live['stages']['page']['waiting'] == 1, live
                 assert live['stages']['page']['bytes'] == 768, live
-                assert snapshot['stages']['box']['leases'] == 1, snapshot
+                box = snapshot['stages']['box']
+                assert box['leases'] == 2 and box['deferred_count'] == 1, snapshot
+                assert 0 < box['execution_bytes'] == box['workspace_headroom_bytes'], snapshot
+                assert box['bytes'] == box['execution_bytes'] + 2 * 768, snapshot
                 assert snapshot['stages']['page']['leases'] == 2, snapshot
                 for stage in snapshot['stages'].values():
                     assert stage['peak_bytes'] <= stage['limit_bytes'], snapshot

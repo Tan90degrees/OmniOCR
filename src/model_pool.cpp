@@ -81,6 +81,7 @@ struct ModelRegistry::Impl {
         std::mutex mutex;
         std::condition_variable ready;
         int timeout_ms;
+        size_t endpoint_waiters = 0;
         int max_pending = 256, max_concurrent = 1;
         int input_min_width = 1, input_min_height = 1;
         int input_max_width = 100000, input_max_height = 100000;
@@ -546,7 +547,7 @@ struct ModelRegistry::Impl {
                     {"control_phase", phase == Phase::SlowStart ? "slow_start" :
                                       phase == Phase::Probe ? "probe" : "hold"},
                     {"token_estimate_scale", token_scale},
-                    {"queued", batching ? queue.size() : scalar_queue.size()},
+                    {"queued", batching ? queue.size() : scalar_queue.size()+endpoint_waiters},
                     {"window_throughput_per_second", window_throughput},
                     {"window_mean_latency_ms", window_latency_ms},
                     {"window_normalized_work_per_second", window_work_rate},
@@ -783,8 +784,41 @@ struct ModelRegistry::Impl {
                 throw_if_cancelled();
                 return response;
             }
+            const auto queued_at=Clock::now();
+            const auto deadline=queued_at+std::chrono::milliseconds(timeout_ms);
+            // Endpoint rules provision one handle per physical group slot.
+            // Acquire the shared permit first and return the handle before
+            // releasing it. No second FIFO or handle wait is necessary.
+            if (endpoint && !visual_scheduler) {
+                {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    if (endpoint_waiters >= size_t(max_pending))
+                        throw std::runtime_error("model instance queue is full");
+                    ++endpoint_waiters;
+                }
+                bool admitted=false;
+                try {
+                    return endpoint->run(deadline,[&] {
+                        admitted=true;
+                        return scalar(*input,prompt,score,queued_at,deadline,true);
+                    });
+                } catch (...) {
+                    if (!admitted) {
+                        std::lock_guard<std::mutex> guard(mutex);
+                        --endpoint_waiters;
+                        if (Clock::now()>=deadline) ++acquisition_timeout_total;
+                    }
+                    throw;
+                }
+            }
+            return scalar(*input,prompt,score,queued_at,deadline,false);
+        }
+        Json scalar(const Image& image,const std::string& prompt,std::optional<double> score,
+                    Clock::time_point queued_at,Clock::time_point deadline,bool admitted) {
+            const auto* input=&image;
             std::unique_lock<std::mutex> lock(mutex);
-            if (scalar_queue.size() >= size_t(max_pending))
+            if (admitted) --endpoint_waiters;
+            else if (scalar_queue.size() >= size_t(max_pending))
                 throw std::runtime_error("model instance queue is full");
             if (adaptive && !inflight && scalar_queue.empty()) {
                 // Exclude the idle gap between offline jobs from the next
@@ -797,66 +831,70 @@ struct ModelRegistry::Impl {
                 evaluating_probe = false;
                 phase = Phase::SlowStart;
             }
-            const auto ticket = next_ticket++;
             const size_t tokens = adaptive ? estimate_tokens(*input, prompt) : 0;
             const size_t work = adaptive ? normalized_work(*input, prompt) : 0;
-            const auto queued_at = std::chrono::steady_clock::now();
-            std::condition_variable turn;
-            auto& signal = adaptive || visual_scheduler ? ready : turn;
-            ScalarWaiter waiter{ticket, tokens, &signal};
-            if (visual_scheduler) {
-                waiter.visual = visual_cost(*input);
-                waiter.prefill = size_t(prompt_overhead) + (prompt.size() + 3) / 4 + waiter.visual;
-                if (waiter.prefill + size_t(visual_output_tokens) > size_t(server_model_len))
-                    throw std::runtime_error("estimated vLLM request exceeds max_model_len");
-                waiter.bucket = size_t(std::upper_bound(bucket_edges.begin(), bucket_edges.end(),
-                    waiter.visual) - bucket_edges.begin());
-                waiter.queued_at = queued_at;
-            }
-            scalar_queue.push_back(waiter);
-            const bool budget_blocked = adaptive && inflight &&
-                (inflight_tokens > current_token_budget || tokens > current_token_budget - inflight_tokens);
-            if (budget_blocked) { ++window_budget_pressure; ++budget_pressure_total; }
-            if (adaptive && (inflight >= size_t(target) ||
-                budget_blocked)) {
-                ++window_pressure;
-                ++pressure_total;
-            }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-            while (next_admissible() != ticket && !cancellation_requested() &&
-                   std::chrono::steady_clock::now() < deadline) {
-                auto wake = std::min(deadline,
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(20));
-                if (visual_scheduler && !scalar_queue.empty() && available.size() &&
-                    inflight < ceiling() && dispatch_wave.empty()) {
-                    wake = std::min(wake, scalar_queue.front().queued_at +
-                        std::chrono::milliseconds(visual_wait_ms));
+            size_t visual=0;
+            // Uncontended fixed/AIMD requests need no ticket queue either.
+            if (!admitted && (adaptive || visual_scheduler || !scalar_queue.empty() ||
+                              available.empty() || inflight>=ceiling())) {
+                const auto ticket=next_ticket++;
+                std::condition_variable turn;
+                auto& signal = adaptive || visual_scheduler ? ready : turn;
+                ScalarWaiter waiter{ticket, tokens, &signal};
+                if (visual_scheduler) {
+                    waiter.visual = visual_cost(*input);
+                    waiter.prefill = size_t(prompt_overhead) + (prompt.size() + 3) / 4 + waiter.visual;
+                    if (waiter.prefill + size_t(visual_output_tokens) > size_t(server_model_len))
+                        throw std::runtime_error("estimated vLLM request exceeds max_model_len");
+                    waiter.bucket = size_t(std::upper_bound(bucket_edges.begin(), bucket_edges.end(),
+                        waiter.visual) - bucket_edges.begin());
+                    waiter.queued_at = queued_at;
                 }
-                signal.wait_until(lock, wake);
-            }
-            if (next_admissible() != ticket || cancellation_requested()) {
-                if (!cancellation_requested()) ++acquisition_timeout_total;
-                dispatch_wave.erase(std::remove(dispatch_wave.begin(), dispatch_wave.end(), ticket), dispatch_wave.end());
-                scalar_queue.erase(std::find_if(scalar_queue.begin(), scalar_queue.end(),
-                    [&](const ScalarWaiter& waiter) { return waiter.ticket == ticket; }));
-                wake_scalar();
-                lock.unlock();
-                throw_if_cancelled();
-                throw std::runtime_error("model instance acquisition timed out");
-            }
-            auto selected = std::find_if(scalar_queue.begin(), scalar_queue.end(),
-                [&](const ScalarWaiter& waiter) { return waiter.ticket == ticket; });
-            if (visual_scheduler) {
-                dispatch_wave.pop_front();
-                ++bucket_dispatched[selected->bucket];
-                if (dynamic_visual_buckets) {
-                    if (visual_dynamic_bucket_dispatched.size() <= selected->dynamic_bucket)
-                        visual_dynamic_bucket_dispatched.resize(selected->dynamic_bucket + 1);
-                    ++visual_dynamic_bucket_dispatched[selected->dynamic_bucket];
-                    if (selected != scalar_queue.begin()) ++scalar_queue.front().bypasses;
+                scalar_queue.push_back(waiter);
+                const bool budget_blocked = adaptive && inflight &&
+                    (inflight_tokens > current_token_budget || tokens > current_token_budget - inflight_tokens);
+                if (budget_blocked) { ++window_budget_pressure; ++budget_pressure_total; }
+                if (adaptive && (inflight >= size_t(target) ||
+                    budget_blocked)) {
+                    ++window_pressure;
+                    ++pressure_total;
                 }
-            } else if (selected != scalar_queue.begin()) ++scalar_queue.front().bypasses;
-            scalar_queue.erase(selected);
+                while (next_admissible() != ticket && !cancellation_requested() &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    auto wake = std::min(deadline,
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(20));
+                    if (visual_scheduler && !scalar_queue.empty() && available.size() &&
+                        inflight < ceiling() && dispatch_wave.empty()) {
+                        wake = std::min(wake, scalar_queue.front().queued_at +
+                            std::chrono::milliseconds(visual_wait_ms));
+                    }
+                    signal.wait_until(lock, wake);
+                }
+                if (next_admissible() != ticket || cancellation_requested()) {
+                    if (!cancellation_requested()) ++acquisition_timeout_total;
+                    dispatch_wave.erase(std::remove(dispatch_wave.begin(), dispatch_wave.end(), ticket), dispatch_wave.end());
+                    scalar_queue.erase(std::find_if(scalar_queue.begin(), scalar_queue.end(),
+                        [&](const ScalarWaiter& waiter) { return waiter.ticket == ticket; }));
+                    wake_scalar();
+                    lock.unlock();
+                    throw_if_cancelled();
+                    throw std::runtime_error("model instance acquisition timed out");
+                }
+                auto selected = std::find_if(scalar_queue.begin(), scalar_queue.end(),
+                    [&](const ScalarWaiter& waiter) { return waiter.ticket == ticket; });
+                if (visual_scheduler) {
+                    dispatch_wave.pop_front();
+                    ++bucket_dispatched[selected->bucket];
+                    if (dynamic_visual_buckets) {
+                        if (visual_dynamic_bucket_dispatched.size() <= selected->dynamic_bucket)
+                            visual_dynamic_bucket_dispatched.resize(selected->dynamic_bucket + 1);
+                        ++visual_dynamic_bucket_dispatched[selected->dynamic_bucket];
+                        if (selected != scalar_queue.begin()) ++scalar_queue.front().bypasses;
+                    }
+                } else if (selected != scalar_queue.begin()) ++scalar_queue.front().bypasses;
+                scalar_queue.erase(selected);
+                visual=waiter.visual;
+            }
             queue_wait_ms_total += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - queued_at).count();
             size_t index = available.front(); available.pop_front();
@@ -864,7 +902,7 @@ struct ModelRegistry::Impl {
             if (aimd) aimd->active(inflight);
             if (adaptive) inflight_tokens += tokens;
             if (visual_scheduler) {
-                inflight_visual_tokens += waiter.visual;
+                inflight_visual_tokens += visual;
                 peak_inflight_visual_tokens = std::max(peak_inflight_visual_tokens, inflight_visual_tokens);
             }
             const auto epoch = control_epoch;
@@ -897,7 +935,7 @@ struct ModelRegistry::Impl {
                       pool.wake_scalar();
                     }
                 }
-            } lease{*this, index, waiter.visual};
+            } lease{*this, index, visual};
             struct Observation {
                 Pool& pool; size_t index; bool success = false;
                 std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -910,7 +948,7 @@ struct ModelRegistry::Impl {
                 try {
                     throw_if_cancelled();
                     auto invoke = [&] { return models[index]->infer_scored(*input, prompt, score); };
-                    auto response = endpoint ? endpoint->run(deadline,invoke) : invoke();
+                    auto response = endpoint && !admitted ? endpoint->run(deadline,invoke) : invoke();
                     throw_if_cancelled();
                     lease.work = normalized_work(*input, prompt);
                     const auto output = models[index]->last_completion_tokens();
@@ -1216,6 +1254,21 @@ Json ModelRegistry::infer(const std::string& id, const Image& image, const std::
     auto it = impl_->pools.find(id);
     if (it == impl_->pools.end()) throw std::runtime_error("unknown model: " + id);
     return it->second->infer(image, prompt, actual_size, score);
+}
+size_t ModelRegistry::recognition_capacity(const std::map<std::string,std::vector<Json>>& routes) const {
+    // One slot can process at most one batch. Routes sharing a group
+    // compete for those same slots, even when they use different models.
+    std::map<const void*,size_t,std::less<const void*>> capacity;
+    for (const auto& route:routes) for (const auto& stage:route.second) {
+        const auto& pool=*impl_->pools.at(stage.at("model").get<std::string>());
+        const void* key=pool.endpoint ? static_cast<const void*>(pool.endpoint) : &pool;
+        auto& items=capacity[key];
+        items=std::max(items,std::min(pool.limits.items,
+            size_t(pool.max_concurrent)*pool.max_batch_size));
+    }
+    size_t count=0;
+    for (const auto& entry:capacity) count+=entry.second;
+    return count;
 }
 Json ModelRegistry::endpoint_metrics() {
     Json result=Json::object();

@@ -118,16 +118,22 @@ void test() {
         check(backend.ready.wait_for(lock,2s,[&]{return backend.active==2;}),
               "model could not borrow the entire endpoint");
     }
+    auto third=submit("a");
+    const auto queued=std::chrono::steady_clock::now()+1s;
+    while (registry.endpoint_metrics()["shared"]["queued"]!=1 &&
+           std::chrono::steady_clock::now()<queued) std::this_thread::sleep_for(5ms);
+    check(registry.endpoint_metrics()["shared"]["queued"]==1 &&
+          registry.scheduler_metrics()["a"]["queued"]==1,"scalar queued outside the shared FIFO");
     auto b=submit("b");
     const auto deadline=std::chrono::steady_clock::now()+1s;
-    while (registry.endpoint_metrics()["shared"]["queued"]!=1 &&
+    while (registry.endpoint_metrics()["shared"]["queued"]!=2 &&
            std::chrono::steady_clock::now()<deadline) std::this_thread::sleep_for(5ms);
-    check(registry.endpoint_metrics()["shared"]["queued"]==1,"batch escaped the shared limit");
+    check(registry.endpoint_metrics()["shared"]["queued"]==2,"batch escaped the shared limit");
     backend.release();
-    check(a.get()["text"]=="a" && second.get()["text"]=="a" && b.get()["text"]=="batch",
+    check(a.get()["text"]=="a" && second.get()["text"]=="a" && third.get()["text"]=="a" && b.get()["text"]=="batch",
           "misrouted shared response");
     auto group=registry.endpoint_metrics()["shared"];
-    check(backend.peak==2 && group["completed_total"]==3 && group["inflight"]==0,
+    check(backend.peak==2 && group["completed_total"]==4 && group["inflight"]==0,
           "endpoint oversubscribed or leaked");
     settings["groups"]["shared"]["inference_aimd"]={{"enabled",true},{"initial_concurrency",2}};
     ModelRegistry adaptive(models,factory,settings);

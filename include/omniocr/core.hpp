@@ -97,6 +97,7 @@ public:
     uint64_t estimated_workspace_bytes(const std::string& id, const Image&, size_t prompt_bytes = 0) const;
     Json infer(const std::string& id, const Image&, const std::string& prompt,
                std::array<int, 2>* actual_size = nullptr, std::optional<double> score = std::nullopt);
+    size_t recognition_capacity(const std::map<std::string,std::vector<Json>>& routes) const;
     Json scheduler_metrics();
     Json endpoint_metrics();
 private:

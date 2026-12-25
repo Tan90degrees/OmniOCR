@@ -104,12 +104,15 @@ v1 顶层和 v2 顶层都可设置 `postprocess`，所有开关默认为 `false`
 | 字段 | 默认值 | 语义 |
 |---|---|---|
 | `enabled` | false | 显式启用，未配置时保留同步路径 |
-| `workers` | 128 | 独立识别线程数，1–256；包含正在等待模型租赁的任务，不等于 HTTP 并发 |
+| `workers` | 按路由容量，最多 128 | 独立识别线程数，1–256；包含正在等待模型租赁的任务，不等于 HTTP 并发 |
 | `max_requests` | 256 | 所有已接纳任务数上限（排队＋执行＋模型租赁等待），1–1000000 |
 | `max_bytes` | 268435456 | 已接纳任务持有的原始 RGB 裁剪图像字节总额，1 字节–1 TiB；执行中的图片也占用配额 |
 | `enqueue_timeout_ms` | 600000 | 等待识别池容量的上限，1–3600000 ms；满载时背压准备线程，超时按 BOX 错误策略处理 |
 
-真实后端并发继续由模型的 `max_concurrent_requests`、自适应 token 预算或视觉调度准入控制。第一轮可保持 **64 个 HTTP 槽位，128 个识别线程**，让额外识别线程形成可供视觉调度选择的模型等待队列；不要把准备线程数、识别线程数和 HTTP 槽位同时调大。开启后 `box_workers=1` 也能准备下一张图，不再把 HTTP 在途数限制为 1。`workers` 不超过 HTTP 槽位时，识别池内的待执行任务仍有界，但模型池通常不会获得很多候选。示例见 `configs/paddle-http-vllm-async.json`。
+推荐先只设 `async_recognition.enabled=true`，让少量 BOX 线程准备图片。未指定 workers 时，识别池按参与识别的模型去重，每个按 min(并发上限 × 最大批大小, max_inflight_items) 计算；共享组只取组内最大值。合计不超过 max_requests 和 128。显式 workers 优先。无识别路由不创建池。这里按静态容量分配线程，不跟随 AIMD 窗口增减线程。普通单条请求直接在共享出口排队，获得额度后才借连接；模型 queued 中的这些等待者也包含在 endpoint queued 中，不应相加。视觉选取和原生组批仍在出口前完成。
+
+性能基线：在启用测试的构建目录运行 `cmake --build build --target omniocr_admission_bench` 和 `./build/omniocr_admission_bench`。模拟后端固定 2 ms，32 调用线程、8 槽位；另对照 4 GiB 预算、每项 1 MiB RGB + 128 MiB 工作区、8 项执行时的接纳数。该测试不分配模拟图片的实际内存。真实压测先关闭视觉分桶和自适应，batch_size=1，固定语料和出口并发；分别只开启共享、AIMD 或批量，对比成功 BOX/s、页/s、P95 和错误率。
+示例见 `configs/paddle-http-vllm-async.json`。
 
 单张裁剪图像超过 `max_bytes` 会拒绝，不绕过预算。该字节上限不是 RSS 上限：原页、各准备线程当前裁剪、模型 `input_resize` 产生的副本、PNG/Base64、HTTP 与输出缓冲另外占用内存。容量按整个 Pipeline 共享，多个路由/模型共同消耗识别线程；某后端长期阻塞会减少其他后端可用的识别线程。
 
