@@ -1,0 +1,106 @@
+[
+  {
+    "layer": "raw",
+    "cap": 8,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 8,
+    "items": 3072
+  },
+  {
+    "layer": "raw",
+    "cap": 16,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 16,
+    "items": 3072
+  },
+  {
+    "layer": "raw",
+    "cap": 32,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 32,
+    "items": 3072
+  },
+  {
+    "layer": "raw",
+    "cap": 48,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 48,
+    "items": 3072
+  },
+  {
+    "layer": "raw",
+    "cap": 64,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 64,
+    "items": 3072
+  },
+  {
+    "layer": "raw",
+    "cap": 96,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 96,
+    "items": 3072
+  },
+  {
+    "layer": "raw",
+    "cap": 128,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "cap": 128,
+    "items": 3072
+  },
+  {
+    "layer": "pool",
+    "seconds": 68,
+    "drop_s": 34,
+    "restore_s": 53,
+    "aimd": {
+      "enabled": true
+    }
+  },
+  {
+    "layer": "pool",
+    "seconds": 32,
+    "drop_s": 9,
+    "restore_s": 21,
+    "aimd": {
+      "enabled": true,
+      "initial_concurrency": 128,
+      "window_ms": 1500,
+      "settle_ms": 300,
+      "reprobe_ms": 3000
+    }
+  },
+  {
+    "layer": "pool",
+    "items": 2048,
+    "fault_every": 101,
+    "aimd": {
+      "enabled": true,
+      "initial_concurrency": 64,
+      "window_ms": 500,
+      "settle_ms": 100,
+      "cooldown_ms": 500
+    }
+  }
+]
