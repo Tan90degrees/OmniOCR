@@ -129,21 +129,37 @@ def run(binary):
                                              'input_bytes': 500_000, 'conversion_base_bytes': 64_000,
                                              'pdf_base_bytes': 64_000, 'max_pages_per_file': 1,
                                              'max_boxes_per_file': 1, 'wait_timeout_ms': 3000}}}
+            # A single page producer must feed both inference slots while
+            # the first page is blocked and its source lease has been freed.
+            overlap = copy.deepcopy(config)
+            overlap['execution'].update(page_workers=1)
+            overlap['server']['memory_budget'].update(box_bytes=1 << 20, max_boxes_per_file=3)
+            with server(binary, root, overlap) as base:
+                job = submit(base, tiff)
+                try:
+                    until(lambda: request(base, '/v1/metrics')[1]['models']['ocr']['inflight'] == 2)
+                    until(lambda: metrics(base)['stages']['page']['leases'] == 0)
+                    assert status(base, job)['pages_completed'] == 0
+                finally:
+                    backend.release.set()
+                assert finished(base, job)['pages_completed'] == 3
+                empty(base)
+            backend.entered.clear()
+            backend.release.clear()
             with server(binary, root, config) as base:
-                first = submit(base, tiff)
+                first = submit(base, raster)
                 assert backend.entered.wait(5)
                 queued = submit(base, raster)
                 until(lambda: metrics(base)['stages']['box']['waiting'] == 1)
                 snapshot = metrics(base)
                 live = status(base, first)['memory_budget']
-                assert live['pages_total'] == 3 and live['stages']['page']['leases'] == 1, live
-                assert live['stages']['page']['waiting'] == 1, live
-                assert live['stages']['page']['bytes'] == 768, live
+                assert live['stages']['page']['leases'] == 0, live
+                assert live['stages']['page']['bytes'] == 0, live
                 box = snapshot['stages']['box']
                 assert box['leases'] == 2 and box['deferred_count'] == 1, snapshot
                 assert 0 < box['execution_bytes'] == box['workspace_headroom_bytes'], snapshot
                 assert box['bytes'] == box['execution_bytes'] + 2 * 768, snapshot
-                assert snapshot['stages']['page']['leases'] == 2, snapshot
+                assert snapshot['stages']['page']['leases'] == 0, snapshot
                 for stage in snapshot['stages'].values():
                     assert stage['peak_bytes'] <= stage['limit_bytes'], snapshot
                 # Both a waiter and a running async crop can be cancelled.

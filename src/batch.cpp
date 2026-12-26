@@ -117,6 +117,7 @@ std::vector<BatchResult> Pipeline::run_batch(const std::vector<BatchJob>& jobs,
         changed.notify_all();
     };
 
+    size_t pending_pages=0;
     auto page_worker = [&] {
         while (true) {
             Pending task;
@@ -139,25 +140,40 @@ std::vector<BatchResult> Pipeline::run_batch(const std::vector<BatchJob>& jobs,
                 std::lock_guard<std::mutex> guard(mutex);
                 if (!results[task.job].error.empty()) continue;
             }
-            try {
-                Page page = options.box_workers > 1 ?
-                    process_page(task.page, task.image, outputs[task.job], options.box_workers,
-                        [&box_pool](std::function<void()> work) {
-                            return box_pool.submit(std::move(work));
-                        }) :
-                    process_page(task.page, task.image, outputs[task.job], 1);
+            const bool async=recognition_pool_ && !config_.contains("page_model");
+            auto complete=[&,id=task.job,n=task.page,async](Page page,std::exception_ptr error) {
+                try {
+                    if (error) std::rethrow_exception(error);
+                    std::lock_guard<std::mutex> guard(mutex);
+                    if (results[id].error.empty() && !finished[id].emplace(n,std::move(page)).second)
+                        throw std::runtime_error("duplicate page number");
+                } catch (const std::exception& e) { fail(id,e.what()); }
+                catch (...) { fail(id,"unknown page processing error"); }
+                if (async) {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    --pending_pages;
+                    changed.notify_all();
+                }
+            };
+            if (async) {
                 std::lock_guard<std::mutex> guard(mutex);
-                if (results[task.job].error.empty() &&
-                    !finished[task.job].emplace(task.page, std::move(page)).second)
-                    throw std::runtime_error("duplicate page number");
-            } catch (const std::exception& e) {
-                fail(task.job, e.what());
-            } catch (...) {
-                fail(task.job, "unknown page processing error");
+                ++pending_pages;
             }
+            try {
+                BoxSubmit submit;
+                if (options.box_workers>1)
+                    submit=[&box_pool](std::function<void()> work){return box_pool.submit(std::move(work));};
+                auto page=process_page(task.page,task.image,outputs[task.job],options.box_workers,
+                    submit,{},nullptr,nullptr,{},nullptr,async ? PageDone(complete) : PageDone{});
+                if (!async) complete(std::move(page),{});
+            } catch (...) { complete({},std::current_exception()); }
         }
     };
 
+    auto drain=[&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock,[&]{return pending_pages==0;});
+    };
     std::vector<std::thread> threads;
     try {
         for (int i = 0; i < options.page_workers; ++i) threads.emplace_back(page_worker);
@@ -169,9 +185,11 @@ std::vector<BatchResult> Pipeline::run_batch(const std::vector<BatchJob>& jobs,
         }
         changed.notify_all();
         for (auto& thread : threads) thread.join();
+        drain();
         throw;
     }
     for (auto& thread : threads) thread.join();
+    drain();
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].error.empty()) continue;
         for (auto& [number, page] : finished[i])

@@ -167,11 +167,14 @@ public:
 private:
     friend class ServerScheduler;  // Persistent REST dispatcher shares the bounded model registry.
     using BoxSubmit = std::function<std::future<void>(std::function<void()>)>;
+    using PageDone = std::function<void(Page,std::exception_ptr)>;
+    void drain_recognition();
     Page process_page(int number, const Image& image, const fs::path& output_dir,
                       int box_workers, const BoxSubmit& submit = {},
                       const CancellationToken& cancel = {},
                       MemoryLease* memory = nullptr, MemoryLease* result = nullptr,
-                      const fs::path& source = {}, HeadCapture* head = nullptr);
+                      const fs::path& source = {}, HeadCapture* head = nullptr,
+                      PageDone complete = {}, std::function<void()> prepared = {});
     uint64_t estimated_page_resident_bytes(int width, int height) const;
     Json config_;
     std::map<std::string, std::vector<Json>> recognition_stages_;
