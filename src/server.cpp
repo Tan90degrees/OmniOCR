@@ -621,69 +621,85 @@ class ServerScheduler {
                 ++work.job->pages_running;
             }
             changed_.notify_all();
-            bool counted = true;
+            std::shared_ptr<MemoryLease> retained;
+            auto release=[&] {
+                image_cache().recycle(std::move(work.image.rgb));
+                work.image={};
+                work.memory={};
+            };
             try {
-                // BOX work uses a separate fixed pool so one page can expose
-                // several regions concurrently without page_workers * box_workers
-                // OS threads. The model pool still bounds backend calls.
                 CancellationScope scope(work.job->cancel.get());
-                auto retained = memory_ ? memory_->acquire(work.job->memory, memory::result, 0) : MemoryLease{};
-                Page page = options_.box_workers > 1 ?
-                    pipeline_.process_page(work.number, work.image, work.job->output,
-                        options_.box_workers, [this](std::function<void()> task) {
-                            return box_pool_.submit(std::move(task));
-                        }, work.job->cancel, &work.memory, &retained, work.job->input, work.job->head.get()) :
-                    pipeline_.process_page(work.number, work.image, work.job->output, 1, {}, work.job->cancel,
-                                           &work.memory, &retained, work.job->input, work.job->head.get());
+                retained=std::make_shared<MemoryLease>();
+                if (memory_) *retained=memory_->acquire(work.job->memory,memory::result,0);
+                Pipeline::BoxSubmit submit;
+                if (options_.box_workers>1)
+                    submit=[this](std::function<void()> task){return box_pool_.submit(std::move(task));};
+                Pipeline::PageDone done;
+                if (pipeline_.recognition_pool_ && !pipeline_.config_.contains("page_model"))
+                    done=[this,job=work.job,n=work.number,retained](Page page,std::exception_ptr error) {
+                        finish_page(job,n,std::move(*retained),std::move(page),error);
+                    };
+                auto page=pipeline_.process_page(work.number,work.image,work.job->output,options_.box_workers,
+                    submit,work.job->cancel,&work.memory,retained.get(),work.job->input,work.job->head.get(),
+                    done,release);
+                if (!done) {
+                    release();
+                    finish_page(work.job,work.number,std::move(*retained),std::move(page),{});
+                }
+            } catch (...) {
+                release();
+                finish_page(work.job,work.number,retained ? std::move(*retained) : MemoryLease{},
+                            {},std::current_exception());
+            }
+        }
+    }
+    void finish_page(const std::shared_ptr<Job>& job,int number,MemoryLease retained,
+                     Page page,std::exception_ptr error) {
+            bool counted=true;
+            try {
+                CancellationScope scope(job->cancel.get());
+                if (error) std::rethrow_exception(error);
                 uint64_t spooled=0;
-                if (work.job->spool) {
-                    auto scratch = memory_ ? memory_->acquire(work.job->memory,memory::finalize,
+                if (job->spool) {
+                    auto scratch = memory_ ? memory_->acquire(job->memory,memory::finalize,
                         memory::add(65536,memory::mul(retained.bytes(),6))) : MemoryLease{};
-                    spooled=work.job->spool->write(page);
+                    spooled=job->spool->write(page);
                     page={};
                     retained={};
                 }
-                image_cache().recycle(std::move(work.image.rgb));
-                work.image = {};
-                work.memory = {};
                 FinishedDocument done;
                 bool ready;
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
-                    --work.job->pages_running;
+                    --job->pages_running;
                     counted = false;
                     ready = false;
-                    if (work.job->state != "cancelling" && !terminal(work.job->state)) {
-                        if (spooled) work.job->largest_spool=std::max(work.job->largest_spool,spooled);
-                        else if (!work.job->pages.emplace(work.number, PageResult{std::move(retained), std::move(page)}).second)
+                    if (job->state != "cancelling" && !terminal(job->state)) {
+                        if (spooled) job->largest_spool=std::max(job->largest_spool,spooled);
+                        else if (!job->pages.emplace(number, PageResult{std::move(retained), std::move(page)}).second)
                             throw std::runtime_error("duplicate PDF page number");
-                        ++work.job->pages_completed;
-                        --work.job->outstanding;
-                        ready = finalize_locked(work.job, done);
+                        ++job->pages_completed;
+                        --job->outstanding;
+                        ready = finalize_locked(job, done);
                     } else {
                         page = {};
                         retained = {};
                     }
-                    finish_cancel_locked(work.job);
+                    finish_cancel_locked(job);
                 }
                 changed_.notify_all();
-                if (ready) finalize(work.job, std::move(done));
+                if (ready) finalize(job, std::move(done));
             } catch (const std::exception& e) {
-                work.image = {};
-                work.memory = {};
                 std::lock_guard<std::mutex> guard(mutex_);
-                if (counted) --work.job->pages_running;
-                fail_locked(work.job, e.what());
-                finish_cancel_locked(work.job);
+                if (counted) --job->pages_running;
+                fail_locked(job, e.what());
+                finish_cancel_locked(job);
             } catch (...) {
-                work.image = {};
-                work.memory = {};
                 std::lock_guard<std::mutex> guard(mutex_);
-                if (counted) --work.job->pages_running;
-                fail_locked(work.job, "unknown page inference error");
-                finish_cancel_locked(work.job);
+                if (counted) --job->pages_running;
+                fail_locked(job, "unknown page inference error");
+                finish_cancel_locked(job);
             }
-        }
     }
 public:
     explicit ServerScheduler(Json config, Options options)
@@ -760,6 +776,7 @@ public:
         admission_changed_.notify_all();
         if (admission_thread_.joinable()) admission_thread_.join();
         for (auto& worker : threads_) worker.join();
+        pipeline_.drain_recognition();
         { std::lock_guard<std::mutex> guard(mutex_); cleanup_shutdown_ = true; }
         changed_.notify_all();
         if (cleanup_thread_.joinable()) cleanup_thread_.join();

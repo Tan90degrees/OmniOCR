@@ -23,8 +23,8 @@ public:
               initial(j.value("initial_concurrency", std::min<size_t>(4, j.value("max_concurrency", hard_max)))),
               maximum(j.value("max_concurrency", hard_max)),
               step(j.value("additive_step", size_t(2))), min_samples(j.value("min_samples", size_t(8))),
-              window_ms(j.value("window_ms", 5000)),
-              settle_ms(j.value("settle_ms", 1000)), reprobe_ms(j.value("reprobe_ms", 30000)),
+              window_ms(j.value("window_ms", 1500)),
+              settle_ms(j.value("settle_ms", 300)), reprobe_ms(j.value("reprobe_ms", 30000)),
               cooldown_ms(j.value("cooldown_ms", 3000)),
               gain(j.value("min_throughput_gain", .05)), backoff(j.value("backoff_ratio", .7)) {
             if (minimum < 1 || minimum > initial || initial > maximum || maximum > hard_max ||
@@ -41,6 +41,16 @@ private:
     uint64_t items_ = 0, last_items_ = 0, requests_ = 0, last_requests_ = 0, increases_ = 0, decreases_ = 0,
         overloads_ = 0;
     double last_item_rate_ = 0, base_rate_ = 0, last_rate_ = 0, last_saturation_ = 0, last_gain_ = 0;
+    double stable_rate_=0;
+    unsigned weak_windows_=0;
+    size_t recovery_cap_=0;
+    void forget() {
+        weak_windows_=0;
+        stable_rate_=0;
+        previous_limit_=0;
+        base_rate_=0;
+        recovery_cap_=0;
+    }
     const char* reason_ = "initial";
 
     void reset(Time now, int delay_ms = 0) {
@@ -71,6 +81,13 @@ private:
         const auto next = std::min(cfg_.maximum, slow ? limit_ * 2 : limit_ + cfg_.step);
         change(next, slow ? Phase::SlowStart : Phase::Probe, slow ? "slow_start" : "additive_probe", now);
     }
+    void probe_down(double rate,Time now) {
+        weak_windows_=0;
+        if (!recovery_cap_) recovery_cap_=limit_;
+        previous_limit_=limit_;
+        base_rate_=rate;
+        change(decreased(limit_),Phase::Probe,"down_probe",now);
+    }
     void advance(Time now) {
         if (now > since_ && active_ == limit_)
             saturated_ += now - std::max(last_, since_);
@@ -88,8 +105,7 @@ public:
             reset(now);
             // A new burst can have a different file mix. Compare against a
             // fresh baseline; a brief replacement gap is not a new burst.
-            previous_limit_ = 0;
-            base_rate_ = 0;
+            forget();
         }
         active_ = count;
     }
@@ -100,8 +116,7 @@ public:
             if (now >= next_decrease_) {
                 change(decreased(limit_), Phase::Backoff, "backend_overload", now);
                 next_decrease_ = now + std::chrono::milliseconds(cfg_.cooldown_ms);
-                previous_limit_ = 0;
-                base_rate_ = 0;
+                forget();
             }
             return;
         }
@@ -119,6 +134,7 @@ public:
         const double seconds = std::chrono::duration<double>(elapsed).count();
         last_saturation_ = std::chrono::duration<double>(saturated_).count() / seconds;
         if (last_saturation_ < .6 || active_ > limit_) {
+            weak_windows_=0;
             reset(now);
             return;
         }
@@ -135,19 +151,62 @@ public:
         last_gain_ = base_rate_ > 0 ? rate / base_rate_ - 1 : 0;
         if (previous_limit_) {
             const auto previous = previous_limit_;
+            const double prior=base_rate_;
             previous_limit_ = 0;
             base_rate_ = 0;
-            if (last_gain_ < -cfg_.gain) {
-                change(std::min(previous, decreased(limit_)), Phase::Hold, "throughput_regression", now);
-                hold(now, "throughput_regression");
+            if (previous>limit_) {
+                // A reversible downward trial, not an overload response.
+                if (last_gain_ < -cfg_.gain) {
+                    stable_rate_=prior;
+                    change(previous,Phase::Hold,"down_probe_reverted",now);
+                    hold(now,"down_probe_reverted");
+                    return;
+                }
+                stable_rate_=rate;
+                if (last_gain_ >= cfg_.gain && limit_>cfg_.minimum) {
+                    probe_down(rate,now);
+                    return;
+                }
+                hold(now,"down_probe_accepted");
                 return;
             }
             if (last_gain_ < cfg_.gain) {
-                change(previous, Phase::Hold, "throughput_flat", now);
-                hold(now, "throughput_flat");
+                const bool regression=last_gain_ < -cfg_.gain;
+                const auto next=regression ? std::min(previous,decreased(limit_)) : previous;
+                stable_rate_=next==previous ? prior : 0;
+                const char* why=regression ? "throughput_regression" : "throughput_flat";
+                change(next,Phase::Hold,why,now);
+                hold(now,why);
+                return;
+            }
+            if (phase_==Phase::Probe && limit_>previous+cfg_.step) {
+                stable_rate_=rate;
+                hold(now,"recovered");
+                return;
+            }
+            // Doubling is wasteful once incremental throughput tapers off.
+            if (phase_==Phase::SlowStart && last_gain_<.30) {
+                stable_rate_=rate;
+                hold(now,"diminishing_returns");
                 return;
             }
         }
+        if (phase_==Phase::Hold && stable_rate_>0) {
+            const double delta=rate/stable_rate_-1;
+            if (delta < -std::max(.20,cfg_.gain) && limit_>cfg_.minimum) {
+                if (++weak_windows_>=2) probe_down(rate,now);
+                return;
+            }
+            weak_windows_=0;
+            if (recovery_cap_>limit_ && delta>.20) {
+                previous_limit_=limit_;
+                base_rate_=rate;
+                change(std::min(recovery_cap_,2*limit_),Phase::Probe,"recovery_probe",now);
+                recovery_cap_=0;
+                return;
+            }
+        }
+        stable_rate_=rate;
         if (limit_ == cfg_.maximum) { hold(now, "at_maximum"); return; }
         if (phase_ != Phase::Hold || now >= next_probe_)
             increase(rate, now, phase_ == Phase::SlowStart);

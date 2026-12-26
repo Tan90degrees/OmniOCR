@@ -96,12 +96,14 @@ Pipeline::Pipeline(Json config, ModelFactory factory) : config_(normalize_config
     }
 }
 Pipeline::~Pipeline() = default;
+void Pipeline::drain_recognition() { recognition_pool_.reset(); }
 Json Pipeline::recognition_metrics() {
     return recognition_pool_ ? recognition_pool_->metrics() : Json{{"enabled", false}};
 }
 Page Pipeline::process_page(int number, const Image& image, const fs::path& output_dir,
                             int box_workers, const BoxSubmit& submit, const CancellationToken& cancel,
-                            MemoryLease* budget, MemoryLease* result_budget, const fs::path& source, HeadCapture* head) {
+                            MemoryLease* budget, MemoryLease* result_budget, const fs::path& source, HeadCapture* head,
+                            PageDone complete, std::function<void()> prepared) {
     CancellationScope page_scope(cancel.get());
     throw_if_cancelled();
     if (head) {
@@ -170,22 +172,49 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
             result_budget->retain(retained);
         }
         if (budget) budget->shrink(image.rgb.capacity());
-        Page page; page.number = number; page.width = image.width; page.height = image.height;
+        // The producer owns one reference until all crop tasks have joined.
+        // Workers retain only the result, never the source page or its stack.
+        struct Completion {
+            Page page;
+            std::atomic<bool> stop{false};
+            std::exception_ptr error;
+            std::mutex error_mutex;
+            std::atomic<size_t> pending{1};
+            std::promise<void> drained;
+            std::function<void(Completion&)> publish;
+            void finish() {
+                if (pending.fetch_sub(1)!=1) return;
+                if (publish) publish(*this);
+                else drained.set_value();
+            }
+        };
+        auto state=std::make_shared<Completion>();
+        auto& page=state->page;
+        page.number=number; page.width=image.width; page.height=image.height;
         page.regions.resize(boxes.size());
-        // Preparation rejoins the shared BOX pool after each region. Optional
-        // recognition work has its own request/byte bounds and page lifetime.
-        std::atomic<size_t> next{0}; std::atomic<bool> stop{false};
-        std::exception_ptr error; std::mutex error_mutex;
-        struct PendingRecognition {
-            std::mutex mutex;
-            std::condition_variable done;
-            size_t count = 0;
-            void add() { std::lock_guard<std::mutex> lock(mutex); ++count; }
-            void finish() { std::lock_guard<std::mutex> lock(mutex); if (!--count) done.notify_all(); }
-            void wait() { std::unique_lock<std::mutex> lock(mutex); done.wait(lock, [&] { return count == 0; }); }
-            ~PendingRecognition() { wait(); }
-        } pending;
-        auto record_error = [&](size_t i, std::exception_ptr failure) {
+        auto& stop=state->stop;
+        auto& error=state->error;
+        auto& error_mutex=state->error_mutex;
+        std::atomic<size_t> next{0};
+        // On a preparation exception, drain all borrowed result leases before
+        // the caller handles the error. Normal async return transfers ownership.
+        struct Producer {
+            Completion& state;
+            bool sealed=false;
+            void seal() { sealed=true; state.finish(); }
+            ~Producer() {
+                if (!sealed) {
+                    state.stop=true;
+                    seal();
+                    state.drained.get_future().wait();
+                }
+            }
+        } producer{*state};
+        auto record_error = [state,record,result_budget](size_t i,std::exception_ptr failure) {
+            auto& page=state->page;
+            auto& stop=state->stop;
+            auto& error=state->error;
+            auto& error_mutex=state->error_mutex;
             try { std::rethrow_exception(failure); }
             catch (const Cancelled&) {
                 std::lock_guard<std::mutex> lock(error_mutex);
@@ -305,12 +334,12 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                 }
                 if (action == "recognize") {
                     const auto bytes = crop.rgb.size();
-                    auto recognize = [&, i, stages, owned = std::make_shared<BudgetedCrop>(std::move(crop_budget), std::move(crop))] {
+                    auto recognize = [this,state,cancel,result_budget,i,stages,owned = std::make_shared<BudgetedCrop>(std::move(crop_budget), std::move(crop))] {
                         CancellationScope recognition_scope(cancel.get());
                         throw_if_cancelled();
-                        if (stop.load()) throw Cancelled();
+                        if (state->stop.load()) throw Cancelled();
                         owned->memory.begin_execution();
-                        auto& region = page.regions[i];
+                        auto& region = state->page.regions[i];
                         std::string failures;
                         bool recognized = false;
                         for (const auto& stage : *stages) {
@@ -338,14 +367,14 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
                         if (!recognized) throw std::runtime_error("all recognition models failed: " + failures);
                     };
                     if (recognition_pool_) {
-                        pending.add();
+                        ++state->pending;
                         try {
                             recognition_pool_->submit(bytes,
                                 [i, recognize = std::move(recognize), record_error] {
                                     try { recognize(); }
                                     catch (...) { record_error(i, std::current_exception()); throw; }
-                                }, [&] { return stop.load(); }, [&] { pending.finish(); });
-                        } catch (...) { pending.finish(); throw; }
+                                }, [&] { return stop.load(); }, [state] { state->finish(); });
+                        } catch (...) { state->finish(); throw; }
                     } else recognize();
                 }
             } catch (...) { record_error(i, std::current_exception()); }
@@ -362,13 +391,7 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
         // and immediately joining another OS thread for every serial page.
         if (worker_count <= 1) {
             work();
-            pending.wait();
-            throw_if_cancelled();
-            if (error) std::rethrow_exception(error);
-            finalize_composite_page(page,config_.value("postprocess",Json::object()),output_dir);
-            return page;
-        }
-        if (submit) {
+        } else if (submit) {
             // Keep at most worker_count tasks in flight per page. Each task
             // processes one BOX then queues its successor at the tail, which
             // lets other pages take turns without growing the global queue
@@ -411,22 +434,31 @@ Page Pipeline::process_page(int number, const Image& image, const fs::path& outp
             }
             std::unique_lock<std::mutex> lock(done_mutex);
             done.wait(lock, [&] { return outstanding.load() == 0; });
-            pending.wait();
-            throw_if_cancelled();
-            if (error) std::rethrow_exception(error);
-            finalize_composite_page(page,config_.value("postprocess",Json::object()),output_dir);
-            return page;
+        } else {
+            std::vector<std::thread> threads;
+            try { for (size_t i=0;i<worker_count;++i) threads.emplace_back(work); }
+            catch (...) { stop=true; for (auto& t:threads) t.join(); throw; }
+            for (auto& t:threads) t.join();
         }
-        std::vector<std::thread> threads;
-        // Join existing workers if thread creation throws, before any page storage is released.
-        try { for (size_t i = 0; i < worker_count; ++i) threads.emplace_back(work); }
-        catch (...) { stop = true; for (auto& t : threads) t.join(); throw; }
-        for (auto& t : threads) t.join();
-        pending.wait();
+        if (prepared) prepared();
+        if (complete) {
+            state->publish=[this,cancel,output_dir,done=std::move(complete)](Completion& c) {
+                CancellationScope scope(cancel.get());
+                try {
+                    throw_if_cancelled();
+                    if (!c.error) finalize_composite_page(c.page,config_.value("postprocess",Json::object()),output_dir);
+                } catch (...) { c.error=std::current_exception(); }
+                done(std::move(c.page),c.error);
+            };
+            producer.seal();
+            return {};
+        }
+        producer.seal();
+        state->drained.get_future().wait();
         throw_if_cancelled();
         if (error) std::rethrow_exception(error);
-    finalize_composite_page(page,config_.value("postprocess",Json::object()),output_dir);
-    return page;
+        finalize_composite_page(page,config_.value("postprocess",Json::object()),output_dir);
+        return std::move(page);
 }
 Document Pipeline::run(const fs::path& input, const fs::path& output_dir) {
     if (fs::exists(output_dir) && !fs::is_empty(output_dir))

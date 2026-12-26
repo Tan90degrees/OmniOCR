@@ -73,6 +73,33 @@ void single_slot_replacement() {
     c.complete(true,false,start + 1s);
     check(c.limit() == 2, "brief idle replacement gaps must not prevent ramp from 1");
 }
+void silent_drop() {
+    auto cfg=config();
+    cfg.initial=8;
+    InferenceAimd c(cfg,start);
+    auto window=[&](int t,int items,size_t active) {
+        const auto end=start+std::chrono::seconds(t);
+        c.active(active,end-1s);
+        complete(c,items-1,end-10ms);
+        c.complete(true,false,end);
+    };
+    window(1,100,8);
+    window(2,40,8);
+    check(c.limit()==8,"one bad window caused a cut");
+    window(3,40,2);
+    window(4,40,8);
+    check(c.limit()==8,"supply gap counted as saturation");
+    window(5,40,8);
+    check(c.limit()==5,"silent overload at maximum ignored");
+    window(6,25,5);
+    check(c.limit()==8,"harmful down probe not reverted");
+    window(7,10,8);
+    window(8,10,8);
+    window(9,10,5);
+    check(c.limit()==5,"flat probe should retain lower load");
+    window(10,30,5);
+    check(c.limit()==8,"capacity recovery did not re-probe");
+}
 void pressure() {
     auto cfg = config();
     cfg.initial = 8;
@@ -144,6 +171,7 @@ int main() {
         item_rate();
         explore();
         single_slot_replacement();
+        silent_drop();
         pressure();
         streaming_tables();
         cgroup();

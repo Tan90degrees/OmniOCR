@@ -288,6 +288,10 @@ REST 可通过 `server.memory_budget.enabled: true` 启用。上传或路径任�
 旧 server.admission_aimd 是入口兼容别名，旧探测参数不再生效；迁移时把探测参数放到模型。
 指标 resource_admission 与旧别名均可读取。
 
+异步两阶段识别中，REST 与 run_batch 在本页裁剪任务提交完后即可处理下一页。REST 此时归还页面 RGB 及页面租约；尚未识别完的页仍计入 outstanding，继续占用各自的裁剪与结果预算。最后一个识别任务结束后触发页面后处理和按页回填。fair_pages 仍限制单文件未完成页数。单文件同步 CLI 和一阶段路径不变。
+
+inference_aimd 默认 window_ms=1500、settle_ms=300，显式设置优先。慢启动翻倍后收益不足 30% 时停止连续翻倍。保持阶段若连续两个有效饱和窗口比参考吞吐下降超过 20%（或更高的 min_throughput_gain），即使已到上限也会按 backoff_ratio 向下探测。若吞吐明显变差则回滚，明显改善则继续试降；恢复时只试探至降速前上限以内。通过 last_reason 查看 down_probe、down_probe_reverted、recovery_probe 等状态。不同 BOX 的输出长度变化也可能使条目吞吐波动，低样本或长尾场景可显式加长窗口。
+
 出口只根据各 HTTP 模型实际槽位饱和度、成功推理项/s 和后端过载信号调节。饱和后慢启动、加性探测、
 收益不足回到前次窗口，429/503/超时乘性退避，冷却期不重复降窗。支持标量 vllm、http_json、
 http_multipart，可与标量视觉分桶或 http_json 原生批量共用，不与旧 adaptive_concurrency token 控制器混用。
